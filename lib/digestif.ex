@@ -33,9 +33,34 @@ defmodule Digestif do
   Authentication libraries and applications with several independent
   hashing policies can use the explicit `{module, options}` API in
   `Digestif.Hasher` rather than global application configuration.
+
+  ## Telemetry
+
+  Digestif emits `:telemetry` span events for core operations:
+
+    * `[:digestif, :hash, :start | :stop | :exception]` — emitted by
+      `Digestif.hash/1` (direct calls to an adapter's `hash/2` are not
+      instrumented). Metadata: `%{algorithm: String.t() | nil, telemetry_span_context: reference()}`.
+    * `[:digestif, :verify, :start | :stop | :exception]` — emitted by
+      `Digestif.verify?/2` and `Digestif.Hasher.verify_with_hashers/4`. Start
+      metadata: `%{algorithm: String.t() | nil, legacy?: boolean(), telemetry_span_context: reference()}`;
+      stop metadata adds `outcome: :ok | :error`.
+    * `[:digestif, :no_user_verify, :start | :stop | :exception]` — emitted by
+      `Digestif.no_user_verify/1` and `Digestif.Hasher.no_user_verify/2`.
+      Metadata: `%{algorithm: String.t() | nil, telemetry_span_context: reference()}`.
+
+  `:exception` events include `kind` (`:error | :exit | :throw`), a redacted
+  `reason` (exception module name, atom/tuple tag, or `:redacted` — never the
+  exception message or matched payload), and a redacted `stacktrace` (argument
+  lists replaced with arity). Passwords, stored hashes, salts, digests, and
+  adapter options are never included in telemetry measurements or metadata.
+
+  This redaction covers only the telemetry event itself: the re-raised
+  exception and any crash report logged by the host still carry whatever the
+  BEAM puts in them.
   """
 
-  alias Digestif.{Argon2id, Hasher}
+  alias Digestif.{Argon2id, Hasher, Telemetry}
 
   @default_hasher {Argon2id, []}
 
@@ -56,14 +81,16 @@ defmodule Digestif do
     limit = Hasher.password_byte_limit(hasher)
     Hasher.ensure_password_length!(value, limit)
 
-    case module.hash(value, options) do
-      {:ok, encoded_hash} when is_binary(encoded_hash) ->
-        encoded_hash
+    Telemetry.span_hash(module, fn ->
+      case module.hash(value, options) do
+        {:ok, encoded_hash} when is_binary(encoded_hash) ->
+          encoded_hash
 
-      _invalid ->
-        raise "hasher #{inspect(module)} returned an invalid result from hash/2; " <>
-                "fix hash/2 to return {:ok, encoded_hash}"
-    end
+        _invalid ->
+          raise "hasher #{inspect(module)} returned an invalid result from hash/2; " <>
+                  "fix hash/2 to return {:ok, encoded_hash}"
+      end
+    end)
   end
 
   # Catch non-binary inputs inside a matched clause so BEAM raises a sanitized

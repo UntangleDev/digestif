@@ -37,6 +37,7 @@ defmodule Digestif.MixProject do
     [
       {:argon2_elixir, "~> 4.0"},
       {:bcrypt_elixir, "~> 3.0", optional: true},
+      {:telemetry, "~> 1.3"},
       {:stream_data, "~> 1.2", only: [:dev, :test]},
       {:ex_doc, "~> 0.38", only: :dev, runtime: false},
       {:mix_audit, "~> 2.1", only: [:dev, :test], runtime: false},
