@@ -110,9 +110,11 @@ defmodule Digestif.Argon2id do
   ]
 
   @impl true
+  @spec algorithm() :: String.t()
   def algorithm, do: @algorithm
 
   @impl true
+  @spec hash(String.t(), keyword()) :: {:ok, String.t()}
   def hash(password, options) when is_binary(password) and is_list(options) do
     normalized = normalize_options!(options)
     backend = backend!(normalized.backend)
@@ -127,6 +129,7 @@ defmodule Digestif.Argon2id do
   end
 
   @impl true
+  @spec verify(String.t(), String.t(), keyword()) :: boolean()
   def verify(password, encoded_hash, options)
       when is_binary(password) and is_binary(encoded_hash) and is_list(options) do
     normalized = normalize_options!(options)
@@ -148,6 +151,7 @@ defmodule Digestif.Argon2id do
   end
 
   @impl true
+  @spec no_user_verify(String.t(), keyword()) :: false
   def no_user_verify(password, options) when is_binary(password) and is_list(options) do
     normalized = normalize_options!(options)
     dummy_verify(backend!(normalized.backend), normalized)
@@ -164,6 +168,7 @@ defmodule Digestif.Argon2id do
   configuration at all.
   """
   @impl true
+  @spec needs_rehash?(String.t(), keyword()) :: boolean()
   def needs_rehash?(encoded_hash, options \\ []) when is_binary(encoded_hash) do
     normalized = normalize_options!(options)
 

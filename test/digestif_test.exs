@@ -264,6 +264,19 @@ defmodule DigestifTest do
     end
   end
 
+  test "validate_config/0 validates the configured primary and legacy hashers" do
+    assert :ok = Digestif.validate_config()
+
+    Application.put_env(:digestif, :hasher, {PBKDF2, [iterations: 1]})
+    assert {:error, %ArgumentError{message: message}} = Digestif.validate_config()
+    assert message =~ "iterations"
+
+    Application.put_env(:digestif, :hasher, {PBKDF2, []})
+    Application.put_env(:digestif, :legacy_hashers, [{PBKDF2, []}])
+    assert {:error, %ArgumentError{message: collision_message}} = Digestif.validate_config()
+    assert collision_message =~ "must be unique"
+  end
+
   defp restore_env(key, nil), do: Application.delete_env(:digestif, key)
   defp restore_env(key, value), do: Application.put_env(:digestif, key, value)
 end

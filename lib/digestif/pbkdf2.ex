@@ -72,9 +72,11 @@ defmodule Digestif.PBKDF2 do
   ]
 
   @impl true
+  @spec algorithm() :: String.t()
   def algorithm, do: @algorithm
 
   @impl true
+  @spec hash(String.t(), keyword()) :: {:ok, String.t()}
   def hash(password, options) when is_binary(password) and is_list(options) do
     normalized = normalize_options!(options)
     Hasher.ensure_password_length!(password)
@@ -89,6 +91,7 @@ defmodule Digestif.PBKDF2 do
   end
 
   @impl true
+  @spec verify(String.t(), String.t(), keyword()) :: boolean()
   def verify(password, encoded_hash, options)
       when is_binary(password) and is_binary(encoded_hash) and is_list(options) do
     normalized = normalize_options!(options)
@@ -109,6 +112,7 @@ defmodule Digestif.PBKDF2 do
   end
 
   @impl true
+  @spec no_user_verify(String.t(), keyword()) :: false
   def no_user_verify(password, options) when is_binary(password) and is_list(options) do
     normalized = normalize_options!(options)
     bounded = if byte_size(password) > Hasher.max_password_bytes(), do: "", else: password
@@ -126,6 +130,7 @@ defmodule Digestif.PBKDF2 do
   within `:max_iterations` return `false` and are not downgraded.
   """
   @impl true
+  @spec needs_rehash?(String.t(), keyword()) :: boolean()
   def needs_rehash?(encoded_hash, options \\ []) when is_binary(encoded_hash) do
     normalized = normalize_options!(options)
 

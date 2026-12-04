@@ -9,6 +9,8 @@
   contract.
 - Exposed `Digestif.password_byte_limit/0` returning the effective maximum
   password byte length accepted by the configured primary hasher.
+- Added `Digestif.validate_config/0` returning `:ok | {:error, %ArgumentError{}}`
+  for explicit startup configuration validation.
 
 ### Changed
 

@@ -69,13 +69,19 @@ config :digestif,
 After a successful `verify?/2`, `needs_rehash?/1` returns `true` for a legacy
 hash. Create and persist a new hash with the primary hasher.
 
+Call `:ok = Digestif.validate_config()` in your application's
+`Application.start/2` so configuration mistakes fail at boot rather than at
+the first login. See `Digestif.Hasher` for timing considerations while
+migrating legacy algorithms or older work factors.
+
 ## Algorithms
 
-Argon2id is included by default. `argon2_elixir` compiles a native extension,
-so deployments need a C toolchain when precompiled artifacts are unavailable.
-PBKDF2 uses OTP `:crypto` and requires no additional dependency. Bcrypt support
-is optional; add its backend only when the application needs to migrate
-existing bcrypt hashes:
+Argon2id is included by default. `argon2_elixir` is a required compile-time
+dependency that builds a native extension, so deployments need a C toolchain
+when precompiled artifacts are unavailable — even when configuring PBKDF2 as
+the primary hasher. PBKDF2 itself uses OTP `:crypto` and requires no
+additional dependency. Bcrypt support is optional; add its backend only when
+the application needs to migrate existing bcrypt hashes:
 
 ```elixir
 {:bcrypt_elixir, "~> 3.0"}
