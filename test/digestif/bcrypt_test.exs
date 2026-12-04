@@ -75,9 +75,10 @@ defmodule Digestif.BcryptTest do
     assert BcryptHasher.verify(@password, php_hash, log_rounds: 10)
     refute BcryptHasher.verify("wrong password", php_hash, log_rounds: 10)
 
-    # A stored cost above the configured bound fails closed even for the
-    # correct password, without invoking the backend's variable-cost work.
+    # A stored cost above the default budget (:log_rounds) or an explicit
+    # :max_cost fails closed without invoking the backend's variable-cost work.
     {:ok, strong_hash} = BcryptHasher.hash(@password, log_rounds: 11)
+    refute BcryptHasher.verify(@password, strong_hash, log_rounds: 10)
     refute BcryptHasher.verify(@password, strong_hash, log_rounds: 10, max_cost: 10)
     assert BcryptHasher.verify(@password, strong_hash, log_rounds: 10, max_cost: 11)
 
@@ -95,11 +96,14 @@ defmodule Digestif.BcryptTest do
     end
   end
 
-  test "needs_rehash? tracks prefix and cost policy" do
+  test "needs_rehash? tracks prefix and cost policy without downgrading stronger hashes" do
     {:ok, hash} = BcryptHasher.hash(@password, log_rounds: 10)
+    {:ok, stronger} = BcryptHasher.hash(@password, log_rounds: 11)
 
     refute BcryptHasher.needs_rehash?(hash, log_rounds: 10)
     assert BcryptHasher.needs_rehash?(hash, log_rounds: 11)
+    refute BcryptHasher.needs_rehash?(stronger, log_rounds: 10, max_cost: 11)
+    assert BcryptHasher.needs_rehash?(stronger, log_rounds: 10, max_cost: 10)
     assert BcryptHasher.needs_rehash?(String.replace_prefix(hash, "$2b$", "$2a$"), log_rounds: 10)
     assert BcryptHasher.needs_rehash?(String.replace_prefix(hash, "$2b$", "$2y$"), log_rounds: 10)
     assert BcryptHasher.needs_rehash?("not a hash", log_rounds: 10)

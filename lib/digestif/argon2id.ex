@@ -94,6 +94,10 @@ defmodule Digestif.Argon2id do
     {:ok, ensure_phc!(encoded)}
   end
 
+  def hash(_password, _options) do
+    raise ArgumentError, "password must be a binary and options must be a keyword list"
+  end
+
   @impl true
   def verify(password, encoded_hash, options)
       when is_binary(password) and is_binary(encoded_hash) and is_list(options) do
@@ -106,28 +110,40 @@ defmodule Digestif.Argon2id do
     end
   end
 
+  def verify(_password, _encoded_hash, _options) do
+    raise ArgumentError,
+          "password and encoded_hash must be binaries and options must be a keyword list"
+  end
+
   @impl true
-  def no_user_verify(_password, options) when is_list(options) do
+  def no_user_verify(password, options) when is_binary(password) and is_list(options) do
     normalized = normalize_options!(options)
     dummy_verify(backend!(normalized.backend), normalized)
   end
 
+  def no_user_verify(_password, _options) do
+    raise ArgumentError, "password must be a binary and options must be a keyword list"
+  end
+
   @doc """
   Returns whether a stored Argon2id hash is weaker than the configured
-  parameters. Hashes beyond the verification budget report `true` as well:
-  they cannot verify under this configuration at all.
+  parameters (including shorter salt or tag lengths). Hashes beyond the
+  verification budget report `true` as well: they cannot verify under this
+  configuration at all.
   """
   @impl true
   def needs_rehash?(encoded_hash, options \\ []) when is_binary(encoded_hash) do
     normalized = normalize_options!(options)
 
-    case parse_hash(encoded_hash, normalized) do
-      {:ok, parsed} ->
-        parsed.version != @argon2_version or
-          parsed.memory_kib < normalized.memory_kib or
-          parsed.t_cost < normalized.t_cost or
-          parsed.parallelism < normalized.parallelism
-
+    with {:ok, parsed} <- parse_hash(encoded_hash, normalized),
+         {:ok, salt_len, tag_len} <- decoded_segment_lengths(encoded_hash) do
+      parsed.version != @argon2_version or
+        parsed.memory_kib < normalized.memory_kib or
+        parsed.t_cost < normalized.t_cost or
+        parsed.parallelism < normalized.parallelism or
+        salt_len < @salt_len or
+        tag_len < @hashlen
+    else
       :error ->
         true
     end
@@ -273,6 +289,17 @@ defmodule Digestif.Argon2id do
 
       nil ->
         :error
+    end
+  end
+
+  defp decoded_segment_lengths(encoded_hash) do
+    with [<<>>, @algorithm, _version, _params, encoded_salt, encoded_tag] <-
+           :binary.split(encoded_hash, "$", [:global]),
+         {:ok, salt} <- Base.decode64(encoded_salt, padding: false),
+         {:ok, tag} <- Base.decode64(encoded_tag, padding: false) do
+      {:ok, byte_size(salt), byte_size(tag)}
+    else
+      _malformed -> :error
     end
   end
 end

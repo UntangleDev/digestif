@@ -102,11 +102,12 @@ defmodule Digestif.PBKDF2Test do
     one_byte_salt = <<0>>
     one_byte_digest = :crypto.pbkdf2_hmac(:sha256, @password, one_byte_salt, 600_000, 32)
 
-    assert PBKDF2.verify(
-             @password,
-             "$pbkdf2-sha256$600000$#{encode.(one_byte_salt)}$#{encode.(one_byte_digest)}",
-             []
-           )
+    one_byte_hash =
+      "$pbkdf2-sha256$600000$#{encode.(one_byte_salt)}$#{encode.(one_byte_digest)}"
+
+    assert PBKDF2.verify(@password, one_byte_hash, [])
+    # Short salts verify for legacy compatibility but must trigger rehashing.
+    assert PBKDF2.needs_rehash?(one_byte_hash, [])
 
     empty_salt_digest = :crypto.pbkdf2_hmac(:sha256, @password, "", 600_000, 32)
 
@@ -150,22 +151,25 @@ defmodule Digestif.PBKDF2Test do
 
     assert byte_size(at_ceiling) == 160
     refute PBKDF2.verify(@password, at_ceiling, [])
-    refute PBKDF2.needs_rehash?(at_ceiling, [])
+    assert PBKDF2.needs_rehash?(at_ceiling, [])
 
     assert byte_size(over_ceiling) == 161
     refute PBKDF2.verify(@password, over_ceiling, [])
     assert PBKDF2.needs_rehash?(over_ceiling, [])
   end
 
-  test "a raised verification budget admits stronger stored hashes" do
+  test "a raised verification budget admits stronger stored hashes without downgrading" do
     {:ok, strong} = PBKDF2.hash(@password, iterations: 700_000)
 
     # Over the default budget: fails closed through 600,000 rounds of dummy
     # work rather than trusting the stored cost.
     refute PBKDF2.verify(@password, strong, [])
+    assert PBKDF2.needs_rehash?(strong, [])
 
+    # Within an explicit raised budget, a stronger hash verifies and is not
+    # downgraded back to the lower configured round count.
     assert PBKDF2.verify(@password, strong, max_iterations: 700_000)
-    assert PBKDF2.needs_rehash?(strong, max_iterations: 700_000)
+    refute PBKDF2.needs_rehash?(strong, max_iterations: 700_000)
 
     refute PBKDF2.needs_rehash?(
              strong,

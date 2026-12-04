@@ -81,6 +81,10 @@ defmodule Digestif.PBKDF2 do
     {:ok, encode_hash(normalized.iterations, salt, digest)}
   end
 
+  def hash(_password, _options) do
+    raise ArgumentError, "password must be a binary and options must be a keyword list"
+  end
+
   @impl true
   def verify(password, encoded_hash, options)
       when is_binary(password) and is_binary(encoded_hash) and is_list(options) do
@@ -92,23 +96,35 @@ defmodule Digestif.PBKDF2 do
     end
   end
 
+  def verify(_password, _encoded_hash, _options) do
+    raise ArgumentError,
+          "password and encoded_hash must be binaries and options must be a keyword list"
+  end
+
   @impl true
   def no_user_verify(password, options) when is_binary(password) and is_list(options) do
     normalized = normalize_options!(options)
     dummy_verify(password, normalized)
   end
 
+  def no_user_verify(_password, _options) do
+    raise ArgumentError, "password must be a binary and options must be a keyword list"
+  end
+
   @doc """
-  Returns whether a stored PBKDF2 hash differs from the configured round
-  count. Hashes beyond the verification budget report `true` as well:
-  they cannot verify under this configuration at all.
+  Returns whether a stored PBKDF2 hash is weaker than the configured round
+  count or salt length. Hashes beyond the verification budget report `true` as
+  well: they cannot verify under this configuration at all. Stronger hashes
+  within `:max_iterations` return `false` and are not downgraded.
   """
   @impl true
   def needs_rehash?(encoded_hash, options \\ []) when is_binary(encoded_hash) do
     normalized = normalize_options!(options)
 
-    case preflight_hash(encoded_hash, normalized) do
-      {:ok, rounds} -> rounds != normalized.iterations
+    with {:ok, rounds} <- preflight_hash(encoded_hash, normalized),
+         {:ok, salt, _digest} <- decode_hash(encoded_hash) do
+      rounds < normalized.iterations or byte_size(salt) < @salt_len
+    else
       :error -> true
     end
   end

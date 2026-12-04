@@ -104,34 +104,35 @@ defmodule Digestif.HasherFuzzTest do
       assert Bcrypt.needs_rehash?(unknown_family, @bcrypt_options)
     end
 
-    test "malformed 60-byte bodies are delegated to the backend and fail closed" do
-      # The preflight reads only the prefix and cost; body validity is
-      # bcrypt_elixir's, which rejects these without raising.
+    test "malformed 60-byte bodies and costs below 4 fail closed on the dummy path" do
       garbage_body = "$2b$10$" <> String.duplicate("!", 53)
       below_backend_floor = "$2b$03$" <> String.duplicate(".", 53)
+      above_backend_ceiling = "$2b$32$" <> String.duplicate(".", 53)
 
-      refute Bcrypt.verify(@password, garbage_body, @bcrypt_options)
-      refute Bcrypt.verify(@password, below_backend_floor, @bcrypt_options)
-
-      # A delegated body Digestif never inspected can still match the
-      # configured prefix and cost, so the rehash answer is false; rehash
-      # decisions are only meaningful for hashes that verify.
-      refute Bcrypt.needs_rehash?(garbage_body, @bcrypt_options)
+      for rejected <- [garbage_body, below_backend_floor, above_backend_ceiling] do
+        refute Bcrypt.verify(@password, rejected, @bcrypt_options)
+        assert Bcrypt.needs_rehash?(rejected, @bcrypt_options)
+      end
     end
 
-    test "preflight rejections use dummy work while in-budget bodies reach the backend" do
+    test "preflight rejections use dummy work while valid in-budget hashes reach the backend" do
       options = Keyword.put(@bcrypt_options, :backend, RecordingBcryptBackend)
       body = String.duplicate(".", 53)
 
-      for rejected <- ["$2b$11$" <> body, "$2b$10$" <> body <> "."] do
+      for rejected <- [
+            "$2b$11$" <> body,
+            "$2b$10$" <> body <> ".",
+            "$2b$03$" <> body,
+            "$2b$10$" <> String.duplicate("!", 53)
+          ] do
         refute Bcrypt.verify(@password, rejected, options)
         assert_received {:bcrypt_backend, {:no_user_verify, [log_rounds: 10]}}
         refute_received {:bcrypt_backend, {:verify_pass, _encoded_hash}}
       end
 
-      malformed_body = "$2b$10$" <> String.duplicate("!", 53)
-      refute Bcrypt.verify(@password, malformed_body, options)
-      assert_received {:bcrypt_backend, {:verify_pass, ^malformed_body}}
+      valid_shape = "$2b$10$" <> body
+      refute Bcrypt.verify(@password, valid_shape, options)
+      assert_received {:bcrypt_backend, {:verify_pass, ^valid_shape}}
       refute_received {:bcrypt_backend, {:no_user_verify, _options}}
 
       assert Bcrypt.needs_rehash?("$2b$11$" <> body, @bcrypt_options)
