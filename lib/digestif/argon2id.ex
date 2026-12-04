@@ -35,13 +35,30 @@ defmodule Digestif.Argon2id do
   Stored hashes are application-controlled database values, not untrusted
   network input. This adapter is a minimal resource preflight, defence in
   depth for corrupted, imported, or unexpectedly modified values: it bounds
-  the total encoded length before any other work, extracts only the cost
-  parameters for the budget decision, and hands everything else to
-  `argon2_elixir`, which owns complete format parsing and cryptographic
-  validation. The preflight is not a general parser or sanitizer for
-  adversarial cryptographic encodings; anything it rejects fails closed
-  after the configured dummy work, and malformed values below its ceilings
-  are the backend's to reject.
+  the total encoded length before any other work, validates the canonical PHC
+  structure (rejecting leading zeros, embedded NUL bytes, and trailing data)
+  to extract the version, cost parameters, and segment lengths, and hands
+  valid-shape hashes within budget to `argon2_elixir`. Anything the preflight
+  rejects fails closed after the configured dummy work.
+
+  ## Concurrency and native memory
+
+  `argon2_elixir` runs `hash_nif` and `verify_nif` on BEAM dirty CPU
+  schedulers (`ERL_NIF_DIRTY_JOB_CPU_BOUND`) and allocates its memory in
+  native C heap outside BEAM accounting. Peak native memory is therefore
+  roughly the number of dirty CPU schedulers (`+SDcpu`, one per logical core
+  by default) times `2^m_cost` KiB for the largest `m_cost` a call may use —
+  the configured `m_cost` for `hash/2` and `no_user_verify/2`, or the
+  `:verification_budget` `m_cost` for `verify/3`. Calls beyond `+SDcpu` wait in the dirty-CPU run
+  queue, raising login latency and delaying every other dirty-CPU NIF on the
+  node. Size `:verification_budget` and `+SDcpu` to the node's memory, and
+  rate-limit login attempts to bound the queue.
+
+  If native memory allocation or thread creation fails inside libargon2,
+  `hash/2`, `verify/3`, and `no_user_verify/2` raise `ArgumentError` with
+  libargon2's message rather than returning `false`. Avoid rescuing
+  `ArgumentError` wholesale around `verify/3` as bad input, or native
+  resource exhaustion will be hidden.
   """
 
   @behaviour Digestif.Hasher
@@ -71,10 +88,18 @@ defmodule Digestif.Argon2id do
   # input-proportional work.
   @maximum_encoded_length 320
 
-  # Just enough fixed structure to find the fields Digestif's resource
-  # policy needs — the version for the rehash decision and m/t/p for the
-  # budget decision. Every other validity question belongs to the backend.
-  @phc_pattern ~r/\A\$argon2id\$v=(\d+)\$m=(\d+),t=(\d+),p=(\d+)\$/
+  # Validate the full canonical PHC shape before invoking argon2_elixir's C
+  # NIF so embedded NUL bytes (which truncate C strings in argon2_verify),
+  # leading zeros, and trailing payloads never reach the native parser.
+  @phc_pattern ~r/\A\$argon2id\$v=(16|19)\$m=([1-9]\d*),t=([1-9]\d*),p=([1-9]\d*)\$([A-Za-z0-9+\/]+)\$([A-Za-z0-9+\/]+)\z/
+
+  # Owned by libargon2's argon2_error_message/1 (via Argon2.Base.handle_error/1)
+  # for ARGON2_MEMORY_ALLOCATION_ERROR (-22) and ARGON2_THREAD_FAIL (-33).
+  # argon2_elixir converts every native error code into an ArgumentError, so
+  # matching these strings is what stops native exhaustion from being silently
+  # masked as a wrong password. Pinned against Argon2.Base.error_nif/1 in tests
+  # so a dependency wording change fails loudly instead of masking OOMs.
+  @operational_errors ["Memory allocation error", "Threading failure"]
 
   @default_options [
     backend: @backend,
@@ -142,15 +167,15 @@ defmodule Digestif.Argon2id do
   def needs_rehash?(encoded_hash, options \\ []) when is_binary(encoded_hash) do
     normalized = normalize_options!(options)
 
-    with {:ok, parsed} <- parse_hash(encoded_hash, normalized),
-         {:ok, salt_len, tag_len} <- decoded_segment_lengths(encoded_hash) do
-      parsed.version != @argon2_version or
-        parsed.memory_kib < normalized.memory_kib or
-        parsed.t_cost < normalized.t_cost or
-        parsed.parallelism < normalized.parallelism or
-        salt_len < @salt_len or
-        tag_len < @hashlen
-    else
+    case parse_hash(encoded_hash, normalized) do
+      {:ok, parsed} ->
+        parsed.version != @argon2_version or
+          parsed.memory_kib < normalized.memory_kib or
+          parsed.t_cost < normalized.t_cost or
+          parsed.parallelism < normalized.parallelism or
+          parsed.salt_len < @salt_len or
+          parsed.tag_len < @hashlen
+
       :error ->
         true
     end
@@ -168,7 +193,12 @@ defmodule Digestif.Argon2id do
   defp verify_parsed(backend, password, phc_hash, normalized) do
     apply(backend, :verify_pass, [password, phc_hash])
   rescue
-    ArgumentError -> dummy_verify(backend, normalized)
+    error in ArgumentError ->
+      if error.message in @operational_errors do
+        reraise error, __STACKTRACE__
+      else
+        dummy_verify(backend, normalized)
+      end
   end
 
   defp dummy_verify(backend, normalized) do
@@ -196,11 +226,6 @@ defmodule Digestif.Argon2id do
     m_cost = integer_option!(options, :m_cost, 15, @maximum_m_cost)
     parallelism = integer_option!(options, :parallelism, 1, @maximum_parallelism)
     memory_kib = 1 <<< m_cost
-
-    if memory_kib < 8 * parallelism do
-      raise ArgumentError,
-            "Argon2id memory must be at least 8 KiB per parallelism lane"
-    end
 
     budget =
       Keyword.validate!(Keyword.fetch!(options, :verification_budget),
@@ -273,40 +298,29 @@ defmodule Digestif.Argon2id do
        do: :error
 
   defp parse_hash(encoded_hash, normalized) do
-    case Regex.run(@phc_pattern, encoded_hash, capture: :all_but_first) do
-      [version, memory, t_cost, parallelism] ->
-        memory_kib = String.to_integer(memory)
-        t_cost = String.to_integer(t_cost)
-        parallelism = String.to_integer(parallelism)
-
-        if memory_kib <= normalized.budget_memory_kib and
+    with [version, memory, t_cost, parallelism, encoded_salt, encoded_tag] <-
+           Regex.run(@phc_pattern, encoded_hash, capture: :all_but_first),
+         memory_kib = String.to_integer(memory),
+         t_cost = String.to_integer(t_cost),
+         parallelism = String.to_integer(parallelism),
+         true <-
+           memory_kib <= normalized.budget_memory_kib and
              t_cost <= normalized.budget_t_cost and
-             parallelism <= normalized.budget_parallelism do
-          {:ok,
-           %{
-             version: String.to_integer(version),
-             memory_kib: memory_kib,
-             t_cost: t_cost,
-             parallelism: parallelism,
-             phc_hash: encoded_hash
-           }}
-        else
-          :error
-        end
-
-      nil ->
-        :error
-    end
-  end
-
-  defp decoded_segment_lengths(encoded_hash) do
-    with [<<>>, @algorithm, _version, _params, encoded_salt, encoded_tag] <-
-           :binary.split(encoded_hash, "$", [:global]),
+             parallelism <= normalized.budget_parallelism,
          {:ok, salt} <- Base.decode64(encoded_salt, padding: false),
          {:ok, tag} <- Base.decode64(encoded_tag, padding: false) do
-      {:ok, byte_size(salt), byte_size(tag)}
+      {:ok,
+       %{
+         version: String.to_integer(version),
+         memory_kib: memory_kib,
+         t_cost: t_cost,
+         parallelism: parallelism,
+         salt_len: byte_size(salt),
+         tag_len: byte_size(tag),
+         phc_hash: encoded_hash
+       }}
     else
-      _malformed -> :error
+      _malformed_or_out_of_budget -> :error
     end
   end
 end
