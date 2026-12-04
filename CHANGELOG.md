@@ -40,6 +40,10 @@
 - `Digestif.Argon2id.needs_rehash?/2` and `Digestif.PBKDF2.needs_rehash?/2`
   now flag stored hashes with short salts (< 16 bytes) or short Argon2id tags
   (< 32 bytes) for rehashing.
+- Narrowed the `c:Digestif.Hasher.validate_options!/1` contract to require
+  raising `ArgumentError` to reject options; custom hashers raising other
+  exceptions will now propagate out of `Digestif.validate_config/0` instead of
+  returning `{:error, _}`.
 
 ### Fixed
 
