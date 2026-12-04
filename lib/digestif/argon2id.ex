@@ -127,20 +127,23 @@ defmodule Digestif.Argon2id do
 
   @doc """
   Returns whether a stored Argon2id hash is weaker than the configured
-  parameters. Hashes beyond the verification budget report `true` as well:
-  they cannot verify under this configuration at all.
+  parameters (including shorter salt or tag lengths). Hashes beyond the
+  verification budget report `true` as well: they cannot verify under this
+  configuration at all.
   """
   @impl true
   def needs_rehash?(encoded_hash, options \\ []) when is_binary(encoded_hash) do
     normalized = normalize_options!(options)
 
-    case parse_hash(encoded_hash, normalized) do
-      {:ok, parsed} ->
-        parsed.version != @argon2_version or
-          parsed.memory_kib < normalized.memory_kib or
-          parsed.t_cost < normalized.t_cost or
-          parsed.parallelism < normalized.parallelism
-
+    with {:ok, parsed} <- parse_hash(encoded_hash, normalized),
+         {:ok, salt_len, tag_len} <- decoded_segment_lengths(encoded_hash) do
+      parsed.version != @argon2_version or
+        parsed.memory_kib < normalized.memory_kib or
+        parsed.t_cost < normalized.t_cost or
+        parsed.parallelism < normalized.parallelism or
+        salt_len < @salt_len or
+        tag_len < @hashlen
+    else
       :error ->
         true
     end
@@ -286,6 +289,17 @@ defmodule Digestif.Argon2id do
 
       nil ->
         :error
+    end
+  end
+
+  defp decoded_segment_lengths(encoded_hash) do
+    with [<<>>, @algorithm, _version, _params, encoded_salt, encoded_tag] <-
+           :binary.split(encoded_hash, "$", [:global]),
+         {:ok, salt} <- Base.decode64(encoded_salt, padding: false),
+         {:ok, tag} <- Base.decode64(encoded_tag, padding: false) do
+      {:ok, byte_size(salt), byte_size(tag)}
+    else
+      _malformed -> :error
     end
   end
 end

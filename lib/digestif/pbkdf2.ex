@@ -112,16 +112,19 @@ defmodule Digestif.PBKDF2 do
   end
 
   @doc """
-  Returns whether a stored PBKDF2 hash differs from the configured round
-  count. Hashes beyond the verification budget report `true` as well:
-  they cannot verify under this configuration at all.
+  Returns whether a stored PBKDF2 hash is weaker than the configured round
+  count or salt length. Hashes beyond the verification budget report `true` as
+  well: they cannot verify under this configuration at all. Stronger hashes
+  within `:max_iterations` return `false` and are not downgraded.
   """
   @impl true
   def needs_rehash?(encoded_hash, options \\ []) when is_binary(encoded_hash) do
     normalized = normalize_options!(options)
 
-    case preflight_hash(encoded_hash, normalized) do
-      {:ok, rounds} -> rounds != normalized.iterations
+    with {:ok, rounds} <- preflight_hash(encoded_hash, normalized),
+         {:ok, salt, _digest} <- decode_hash(encoded_hash) do
+      rounds < normalized.iterations or byte_size(salt) < @salt_len
+    else
       :error -> true
     end
   end
