@@ -138,6 +138,12 @@ defmodule Digestif.Hasher do
     end
   end
 
+  # Raise inside a matched clause so a non-binary stored hash never dumps the
+  # plaintext password into a FunctionClauseError stacktrace.
+  def verify_with_hashers(_value, _encoded_hash, _primary, _legacy_hashers) do
+    raise ArgumentError, "value and encoded_hash must be binaries"
+  end
+
   @doc """
   Returns whether a verified hash should be replaced by the primary hasher.
 
