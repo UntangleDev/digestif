@@ -43,6 +43,7 @@ defmodule Digestif.Argon2idTest do
     assert encoded =~ ~r/\A\$argon2id\$v=19\$m=32768,t=2,p=1\$/
     assert Argon2id.verify("correct horse battery staple", encoded, [])
     refute Argon2id.verify("wrong password", encoded, [])
+    refute Argon2id.needs_rehash?(encoded)
     refute Argon2id.needs_rehash?(encoded, [])
   end
 
@@ -244,6 +245,22 @@ defmodule Digestif.Argon2idTest do
   test "the adapter reports a missing backend in-process" do
     assert_raise ArgumentError, ~r/requires the :argon2_elixir dependency/, fn ->
       Argon2id.validate_options!(backend: Digestif.MissingArgon2Backend)
+    end
+
+    assert_raise ArgumentError, ~r/:backend must be a module/, fn ->
+      Argon2id.validate_options!(backend: "not-a-module")
+    end
+  end
+
+  test "hash/2 raises if the backend returns an unexpected non-Argon2id encoding" do
+    defmodule UnexpectedArgon2Backend do
+      def hash_pwd_salt(_password, _options), do: "$argon2i$v=19$m=32768,t=2,p=1$aa$bb"
+      def verify_pass(_password, _hash), do: false
+      def no_user_verify(_options), do: false
+    end
+
+    assert_raise ArgumentError, ~r/unexpected non-Argon2id hash/, fn ->
+      Argon2id.hash("secret", Keyword.put(@test_options, :backend, UnexpectedArgon2Backend))
     end
   end
 
