@@ -177,6 +177,33 @@ defmodule Digestif.Argon2idTest do
     assert Argon2id.needs_rehash?(encoded, Keyword.put(stored_options, :parallelism, 2))
     assert Argon2id.needs_rehash?(String.replace(encoded, "v=19", "v=16"), stored_options)
     assert Argon2id.needs_rehash?("malformed", stored_options)
+
+    # Weak imported salt (< 16 bytes) or short tag (< 32 bytes) must be flagged
+    # for rehash even when m/t/p match the configured costs.
+    short_salt =
+      Argon2.Base.hash_password(
+        "correct horse battery staple",
+        :crypto.strong_rand_bytes(8),
+        m_cost: 15,
+        t_cost: 2,
+        parallelism: 1,
+        hashlen: 32
+      )
+
+    short_tag =
+      Argon2.Base.hash_password(
+        "correct horse battery staple",
+        :crypto.strong_rand_bytes(16),
+        m_cost: 15,
+        t_cost: 2,
+        parallelism: 1,
+        hashlen: 4
+      )
+
+    assert Argon2id.verify("correct horse battery staple", short_salt, @test_options)
+    assert Argon2id.needs_rehash?(short_salt, @test_options)
+    assert Argon2id.verify("correct horse battery staple", short_tag, @test_options)
+    assert Argon2id.needs_rehash?(short_tag, @test_options)
   end
 
   test "adapter options are validated before the hasher is configured" do

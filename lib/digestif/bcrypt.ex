@@ -101,14 +101,23 @@ defmodule Digestif.Bcrypt do
     dummy_verify(backend!(normalized.backend), normalized)
   end
 
-  @doc "Returns whether a stored bcrypt hash differs from the configured prefix and cost."
+  @doc """
+  Returns whether a stored bcrypt hash uses a legacy prefix, has a cost below
+  `:log_rounds`, or exceeds `:max_cost`. Stronger `$2b$` hashes within
+  `:max_cost` return `false` and are not downgraded.
+  """
   @impl true
   def needs_rehash?(encoded_hash, options \\ []) when is_binary(encoded_hash) do
     normalized = normalize_options!(options)
 
     case parse_hash(encoded_hash) do
-      {:ok, parsed} -> parsed.prefix != @algorithm or parsed.cost != normalized.log_rounds
-      :error -> true
+      {:ok, parsed} ->
+        parsed.prefix != @algorithm or
+          parsed.cost < normalized.log_rounds or
+          parsed.cost > normalized.max_cost
+
+      :error ->
+        true
     end
   end
 
