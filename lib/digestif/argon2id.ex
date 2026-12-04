@@ -94,6 +94,10 @@ defmodule Digestif.Argon2id do
     {:ok, ensure_phc!(encoded)}
   end
 
+  def hash(_password, _options) do
+    raise ArgumentError, "password must be a binary and options must be a keyword list"
+  end
+
   @impl true
   def verify(password, encoded_hash, options)
       when is_binary(password) and is_binary(encoded_hash) and is_list(options) do
@@ -104,6 +108,11 @@ defmodule Digestif.Argon2id do
       {:ok, parsed} -> verify_parsed(backend, password, parsed.phc_hash, normalized)
       :error -> dummy_verify(backend, normalized)
     end
+  end
+
+  def verify(_password, _encoded_hash, _options) do
+    raise ArgumentError,
+          "password and encoded_hash must be binaries and options must be a keyword list"
   end
 
   @impl true

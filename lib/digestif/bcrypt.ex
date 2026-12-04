@@ -80,6 +80,10 @@ defmodule Digestif.Bcrypt do
     {:ok, ensure_bcrypt!(encoded)}
   end
 
+  def hash(_password, _options) do
+    raise ArgumentError, "password must be a binary and options must be a keyword list"
+  end
+
   @impl true
   def verify(password, encoded_hash, options)
       when is_binary(password) and is_binary(encoded_hash) and is_list(options) do
@@ -93,6 +97,11 @@ defmodule Digestif.Bcrypt do
       _malformed_or_out_of_bounds ->
         dummy_verify(backend, normalized)
     end
+  end
+
+  def verify(_password, _encoded_hash, _options) do
+    raise ArgumentError,
+          "password and encoded_hash must be binaries and options must be a keyword list"
   end
 
   @impl true
