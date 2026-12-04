@@ -49,9 +49,16 @@ defmodule Digestif do
       {:ok, encoded_hash} when is_binary(encoded_hash) ->
         encoded_hash
 
-      result ->
-        raise "hasher #{inspect(module)} returned invalid result: #{inspect(result)}"
+      _invalid ->
+        raise "hasher #{inspect(module)} returned an invalid result from hash/2; " <>
+                "fix hash/2 to return {:ok, encoded_hash}"
     end
+  end
+
+  # Catch non-binary inputs inside a matched clause so BEAM raises a sanitized
+  # ArgumentError rather than a FunctionClauseError carrying the raw argument.
+  def hash(_value) do
+    raise ArgumentError, "value must be a binary"
   end
 
   @doc """
@@ -68,6 +75,12 @@ defmodule Digestif do
       {:ok, _hasher},
       Hasher.verify_with_hashers(value, encoded_hash, primary, legacy_hashers)
     )
+  end
+
+  # Avoid FunctionClauseError when a caller passes a nil or non-binary hash
+  # (e.g. an OAuth-only user), which would otherwise log the plaintext password.
+  def verify?(_value, _encoded_hash) do
+    raise ArgumentError, "value and encoded_hash must be binaries"
   end
 
   @doc """
