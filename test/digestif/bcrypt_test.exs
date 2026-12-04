@@ -75,9 +75,10 @@ defmodule Digestif.BcryptTest do
     assert BcryptHasher.verify(@password, php_hash, log_rounds: 10)
     refute BcryptHasher.verify("wrong password", php_hash, log_rounds: 10)
 
-    # A stored cost above the configured bound fails closed even for the
-    # correct password, without invoking the backend's variable-cost work.
+    # A stored cost above the default budget (:log_rounds) or an explicit
+    # :max_cost fails closed without invoking the backend's variable-cost work.
     {:ok, strong_hash} = BcryptHasher.hash(@password, log_rounds: 11)
+    refute BcryptHasher.verify(@password, strong_hash, log_rounds: 10)
     refute BcryptHasher.verify(@password, strong_hash, log_rounds: 10, max_cost: 10)
     assert BcryptHasher.verify(@password, strong_hash, log_rounds: 10, max_cost: 11)
 
