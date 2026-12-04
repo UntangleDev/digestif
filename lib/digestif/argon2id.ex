@@ -120,7 +120,7 @@ defmodule Digestif.Argon2id do
     backend = backend!(normalized.backend)
     Hasher.ensure_password_length!(password)
 
-    encoded = apply(backend, :hash_pwd_salt, [password, normalized.backend_options])
+    encoded = backend.hash_pwd_salt(password, normalized.backend_options)
     {:ok, ensure_phc!(encoded)}
   end
 
@@ -196,7 +196,7 @@ defmodule Digestif.Argon2id do
   end
 
   defp verify_parsed(backend, password, phc_hash, normalized) do
-    apply(backend, :verify_pass, [password, phc_hash])
+    backend.verify_pass(password, phc_hash)
   rescue
     error in ArgumentError ->
       if error.message in @operational_errors do
@@ -207,7 +207,7 @@ defmodule Digestif.Argon2id do
   end
 
   defp dummy_verify(backend, normalized) do
-    apply(backend, :no_user_verify, [normalized.backend_options])
+    backend.no_user_verify(normalized.backend_options)
   end
 
   defp backend!(backend) when is_atom(backend) do

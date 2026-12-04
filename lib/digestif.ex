@@ -142,7 +142,7 @@ defmodule Digestif do
   `Application.start/2` so misconfigurations fail at startup rather than at
   the first login.
   """
-  @spec validate_config() :: :ok | {:error, %ArgumentError{}}
+  @spec validate_config() :: :ok | {:error, Exception.t()}
   def validate_config do
     configured_hashers()
     :ok

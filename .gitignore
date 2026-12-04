@@ -25,6 +25,9 @@ erl_crash.dump
 # Ignore package tarball (built via "mix hex.build").
 digestif-*.tar
 
+# Dialyzer PLTs
+/priv/plts/
+
 # Agent instructions and working directories, kept out of the repository for now
 /AGENTS.md
 /CLAUDE.md

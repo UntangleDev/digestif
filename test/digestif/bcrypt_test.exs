@@ -1,9 +1,8 @@
 defmodule Digestif.BcryptTest do
   use ExUnit.Case, async: true
 
-  alias Digestif.Hasher
   alias Digestif.Bcrypt, as: BcryptHasher
-  alias Digestif.PBKDF2
+  alias Digestif.{Hasher, PBKDF2}
 
   defmodule TwoASquatter do
     @behaviour Digestif.Hasher

@@ -9,8 +9,7 @@ defmodule Digestif.HasherFuzzTest do
 
   import Digestif.Fuzz
 
-  alias Digestif.Hasher
-  alias Digestif.{Argon2id, Bcrypt, PBKDF2}
+  alias Digestif.{Argon2id, Bcrypt, Hasher, PBKDF2}
   alias Digestif.TestHasher, as: TestHasher
 
   defmodule RecordingBcryptBackend do

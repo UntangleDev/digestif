@@ -52,6 +52,32 @@ jobs:
       - name: Compile without warnings
         run: mix compile --warnings-as-errors
 
+      - name: Run Credo
+        run: mix credo --strict
+
+      - name: Restore Dialyzer PLTs
+        id: dialyzer-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: priv/plts
+          key: dialyzer-${{ runner.os }}-1.20.2-28.5.0.3-${{ hashFiles('mix.lock') }}
+          restore-keys: |
+            dialyzer-${{ runner.os }}-1.20.2-28.5.0.3-
+
+      - name: Build Dialyzer PLTs
+        if: steps.dialyzer-cache.outputs.cache-hit != 'true'
+        run: mix dialyzer --plt
+
+      - name: Save Dialyzer PLTs
+        if: steps.dialyzer-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: priv/plts
+          key: dialyzer-${{ runner.os }}-1.20.2-28.5.0.3-${{ hashFiles('mix.lock') }}
+
+      - name: Run Dialyzer
+        run: mix dialyzer
+
       - name: Run tests with coverage
         run: mix test --warnings-as-errors --cover
 

@@ -16,6 +16,10 @@ defmodule Digestif.MixProject do
       description: "Robust password hashing with a small Elixir API",
       package: package(),
       docs: docs(),
+      dialyzer: [
+        plt_core_path: "priv/plts",
+        plt_file: {:no_warn, "priv/plts/dialyzer.plt"}
+      ],
       test_coverage: [summary: [threshold: 90]]
     ]
   end
@@ -35,7 +39,9 @@ defmodule Digestif.MixProject do
       {:bcrypt_elixir, "~> 3.0", optional: true},
       {:stream_data, "~> 1.2", only: [:dev, :test]},
       {:ex_doc, "~> 0.38", only: :dev, runtime: false},
-      {:mix_audit, "~> 2.1", only: [:dev, :test], runtime: false}
+      {:mix_audit, "~> 2.1", only: [:dev, :test], runtime: false},
+      {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
+      {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false}
     ]
   end
 
