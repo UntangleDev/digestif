@@ -270,4 +270,69 @@ defmodule Digestif.Argon2idTest do
     assert_received {:argon2_backend, :no_user_verify}
     refute_received {:argon2_backend, {:verify_pass, _}}
   end
+
+  test "embedded NUL bytes and leading-zero parameters fail closed at preflight" do
+    password = "correct horse battery staple"
+    assert {:ok, encoded} = Argon2id.hash(password, @test_options)
+
+    nul_suffixed = encoded <> <<0>> <> "injected_garbage"
+    leading_zero = String.replace(encoded, "m=32768", "m=00032768")
+
+    for malformed <- [nul_suffixed, leading_zero] do
+      refute Argon2id.verify(password, malformed, @test_options)
+      assert Argon2id.needs_rehash?(malformed, @test_options)
+    end
+
+    Process.register(self(), :argon2_backend_probe)
+
+    on_exit(fn ->
+      Process.whereis(:argon2_backend_probe) && Process.unregister(:argon2_backend_probe)
+    end)
+
+    recording_opts = Keyword.put(@test_options, :backend, Digestif.RecordingArgon2Backend)
+
+    for malformed <- [nul_suffixed, leading_zero] do
+      refute Argon2id.verify(password, malformed, recording_opts)
+      assert_received {:argon2_backend, :no_user_verify}
+      refute_received {:argon2_backend, {:verify_pass, _}}
+    end
+  end
+
+  test "operational native errors from the real backend are re-raised rather than masked" do
+    defmodule FailingArgon2Backend do
+      def hash_pwd_salt(_password, _options), do: raise("unused")
+
+      def verify_pass(_password, phc_hash) do
+        case Process.get(:failing_argon2_message) do
+          message when is_binary(message) -> raise ArgumentError, message
+          nil -> phc_hash == "never"
+        end
+      end
+
+      def no_user_verify(_options) do
+        send(self(), :argon2_dummy_called)
+        false
+      end
+    end
+
+    assert {:ok, encoded} = Argon2id.hash("secret", @test_options)
+    opts = Keyword.put(@test_options, :backend, FailingArgon2Backend)
+
+    # Pin directly against argon2.h codes via Argon2.Base.error_nif/1:
+    # ARGON2_MEMORY_ALLOCATION_ERROR = -22, ARGON2_THREAD_FAIL = -33
+    for code <- [-22, -33] do
+      message = code |> Argon2.Base.error_nif() |> List.to_string()
+      Process.put(:failing_argon2_message, message)
+
+      assert_raise ArgumentError, message, fn ->
+        Argon2id.verify("secret", encoded, opts)
+      end
+
+      refute_received :argon2_dummy_called
+    end
+
+    Process.put(:failing_argon2_message, "Decoding failed")
+    refute Argon2id.verify("secret", encoded, opts)
+    assert_received :argon2_dummy_called
+  end
 end

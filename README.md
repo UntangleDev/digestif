@@ -98,6 +98,17 @@ Verification budgets default to the cost used for new hashes. Imported hashes
 with higher legitimate costs require an explicit larger budget. See each
 adapter's module documentation for the allowed ranges.
 
+### Concurrency and resource limits
+
+Argon2id runs on dirty CPU schedulers and allocates its memory in native C
+heap, outside the BEAM's accounting. Peak native memory is therefore roughly
+the number of dirty CPU schedulers (`+SDcpu`, one per core by default) times
+`2^m_cost` KiB for the largest `m_cost` a call may use — the verification
+budget for `verify?/2` (see `Digestif.Argon2id` for default costs). Calls beyond that queue, raising
+login latency and delaying every other dirty-CPU NIF on the node. Size the
+budget and `+SDcpu` to the node's memory, and rate-limit login attempts to
+bound the queue.
+
 ## Libraries and multiple policies
 
 The top-level facade uses application configuration for the common single

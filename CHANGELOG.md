@@ -52,6 +52,10 @@
   unconditionally (preventing alias collisions when a primary omits
   `algorithm/0`), require keyword-list options, and validate `primary_hasher`
   in `Digestif.Hasher.needs_rehash?/3`.
+- Enforced full canonical PHC format parsing in `Digestif.Argon2id` (rejecting
+  embedded NUL bytes, trailing payloads, and leading-zero parameters at
+  preflight) and surfaced native libargon2 memory-allocation and threading
+  failures instead of masking them as wrong passwords.
 
 ## 0.4.2 — 2026-08-12
 
