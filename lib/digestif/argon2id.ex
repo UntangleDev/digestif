@@ -48,6 +48,8 @@ defmodule Digestif.Argon2id do
 
   import Bitwise
 
+  alias Digestif.Hasher
+
   @algorithm "argon2id"
   @argon2_version 19
   @backend Argon2
@@ -89,6 +91,7 @@ defmodule Digestif.Argon2id do
   def hash(password, options) when is_binary(password) and is_list(options) do
     normalized = normalize_options!(options)
     backend = backend!(normalized.backend)
+    Hasher.ensure_password_length!(password)
 
     encoded = apply(backend, :hash_pwd_salt, [password, normalized.backend_options])
     {:ok, ensure_phc!(encoded)}
@@ -104,9 +107,13 @@ defmodule Digestif.Argon2id do
     normalized = normalize_options!(options)
     backend = backend!(normalized.backend)
 
-    case parse_hash(encoded_hash, normalized) do
-      {:ok, parsed} -> verify_parsed(backend, password, parsed.phc_hash, normalized)
-      :error -> dummy_verify(backend, normalized)
+    if byte_size(password) > Hasher.max_password_bytes() do
+      dummy_verify(backend, normalized)
+    else
+      case parse_hash(encoded_hash, normalized) do
+        {:ok, parsed} -> verify_parsed(backend, password, parsed.phc_hash, normalized)
+        :error -> dummy_verify(backend, normalized)
+      end
     end
   end
 

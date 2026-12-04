@@ -33,14 +33,33 @@ defmodule Digestif.Bcrypt do
   Values the preflight rejects fail closed after the configured dummy work so
   `bcrypt_elixir` never fast-rejects malformed inputs without running Blowfish.
 
-  Bcrypt distinguishes only the first 72 bytes of a password, and the
-  adapter declares that limit through `password_byte_limit/0`. A host that
-  configures it as the primary hasher must therefore cap accepted passwords
-  at 72 bytes. No such policy restriction is needed when bcrypt only verifies
-  legacy hashes that already exist.
+  Bcrypt distinguishes only the first 72 bytes of a password and `bcrypt_elixir`
+  uses C string length (`strlen`), which silently truncates at the first NUL
+  byte (`<<0>>`). This adapter declares the 72-byte limit through
+  `password_byte_limit/0` and rejects passwords exceeding 72 bytes or
+  containing NUL bytes in `hash/2` rather than silently truncating new
+  credentials.
+
+  During `verify/3`, passwords exceeding the defensive ceiling owned by
+  `Digestif.Hasher` fail closed through configured dummy work. For
+  within-ceiling inputs:
+
+  - `$2b$` and `$2y$` verifications slice the password to 72 bytes before
+    calling `bcrypt_elixir` (preventing `:binary.bin_to_list/1` heap
+    amplification while preserving compatibility with legacy hashes created
+    from truncated inputs).
+  - `$2a$` verifications refuse inputs of 255 bytes or more through dummy work
+    rather than invoking `bcrypt_elixir`: this backend computes the `$2a$` key
+    length as `(uint8_t)(strlen + 1)`, so inputs of 255 bytes or more wrap to
+    zero and collapse the key to its first byte alone (8 bits of entropy).
+  - Because only `hash/2` rejects NUL bytes, `verify/3` still stops at the
+    first NUL byte when verifying legacy hashes (for example `"abc\0anything"`
+    matches a legacy hash of `"abc"`).
   """
 
   @behaviour Digestif.Hasher
+
+  alias Digestif.Hasher
 
   @algorithm "2b"
   @algorithm_aliases ["2a", "2y"]
@@ -57,6 +76,7 @@ defmodule Digestif.Bcrypt do
   @minimum_cost 4
   @maximum_cost 31
   @password_byte_limit 72
+  @legacy_2a_wrap_bytes 255
 
   @default_options [backend: @backend, log_rounds: 12, max_cost: nil]
 
@@ -75,6 +95,7 @@ defmodule Digestif.Bcrypt do
   def hash(password, options) when is_binary(password) and is_list(options) do
     normalized = normalize_options!(options)
     backend = backend!(normalized.backend)
+    validate_hash_password!(password)
 
     encoded = apply(backend, :hash_pwd_salt, [password, [log_rounds: normalized.log_rounds]])
     {:ok, ensure_bcrypt!(encoded)}
@@ -90,12 +111,23 @@ defmodule Digestif.Bcrypt do
     normalized = normalize_options!(options)
     backend = backend!(normalized.backend)
 
-    case parse_hash(encoded_hash) do
-      {:ok, %{cost: cost} = parsed} when cost <= normalized.max_cost ->
-        verify_parsed(backend, password, parsed.backend_hash, normalized)
+    if byte_size(password) > Hasher.max_password_bytes() do
+      dummy_verify(backend, normalized)
+    else
+      case parse_hash(encoded_hash) do
+        # bcrypt_elixir computes the $2a$ key length as (uint8_t)(strlen + 1).
+        # From 255 bytes the key collapses to the first byte, so the only hashes
+        # such input can match carry eight bits of entropy. Refuse rather than verify.
+        {:ok, %{prefix: "2a"}} when byte_size(password) >= @legacy_2a_wrap_bytes ->
+          dummy_verify(backend, normalized)
 
-      _malformed_or_out_of_bounds ->
-        dummy_verify(backend, normalized)
+        {:ok, %{cost: cost} = parsed} when cost <= normalized.max_cost ->
+          bounded_password = bound_verify_password(password, parsed.prefix)
+          verify_parsed(backend, bounded_password, parsed.backend_hash, normalized)
+
+        _malformed_or_out_of_bounds ->
+          dummy_verify(backend, normalized)
+      end
     end
   end
 
@@ -198,6 +230,27 @@ defmodule Digestif.Bcrypt do
             "bcrypt :#{name} must be an integer between #{minimum} and #{maximum}"
     end
   end
+
+  defp validate_hash_password!(password) do
+    if byte_size(password) > @password_byte_limit do
+      raise ArgumentError,
+            "bcrypt passwords must not exceed #{@password_byte_limit} bytes"
+    end
+
+    if :binary.match(password, <<0>>) != :nomatch do
+      raise ArgumentError, "bcrypt passwords must not contain NUL bytes"
+    end
+  end
+
+  # Bound $2b$/$2y$ passwords before bcrypt_elixir converts them with
+  # :binary.bin_to_list/1 so a large password cannot trigger 16x BEAM heap
+  # amplification while preserving legacy verification for truncated hashes.
+  # $2a$ inputs reaching this point are already below 255 bytes.
+  defp bound_verify_password(password, prefix)
+       when prefix in ["2b", "2y"] and byte_size(password) > @password_byte_limit,
+       do: :binary.part(password, 0, @password_byte_limit)
+
+  defp bound_verify_password(password, _prefix), do: password
 
   defp ensure_bcrypt!(<<"$2b$", _remainder::binary>> = encoded) do
     case parse_hash(encoded) do

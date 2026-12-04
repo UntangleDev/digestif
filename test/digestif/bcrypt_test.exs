@@ -133,6 +133,82 @@ defmodule Digestif.BcryptTest do
     assert Hasher.password_byte_limit({BcryptHasher, [log_rounds: 10]}) == 72
   end
 
+  test "bcrypt hash/2 rejects passwords over 72 bytes or containing NUL bytes" do
+    exact_72 = String.duplicate("a", 72)
+    assert {:ok, hash} = BcryptHasher.hash(exact_72, log_rounds: 10)
+    assert BcryptHasher.verify(exact_72, hash, log_rounds: 10)
+
+    # Legacy $2b$ verification slices >72-byte inputs (within the defensive
+    # ceiling) before invoking bcrypt_elixir, preserving legacy compatibility.
+    assert BcryptHasher.verify(exact_72 <> "extra", hash, log_rounds: 10)
+
+    # Passwords exceeding the library-wide ceiling fail closed via dummy work.
+    oversized = String.duplicate("a", Hasher.max_password_bytes() + 1)
+    refute BcryptHasher.verify(oversized, hash, log_rounds: 10)
+
+    assert_raise ArgumentError, ~r/72 bytes/, fn ->
+      BcryptHasher.hash(exact_72 <> "x", log_rounds: 10)
+    end
+
+    assert_raise ArgumentError, ~r/NUL bytes/, fn ->
+      BcryptHasher.hash("abc\0def", log_rounds: 10)
+    end
+  end
+
+  test "bcrypt verify/3 bounds password length passed to the backend" do
+    defmodule InspectingBcryptBackend do
+      def hash_pwd_salt(_password, _options), do: raise("unused")
+
+      def verify_pass(password, _encoded_hash) do
+        send(self(), {:seen_password_bytes, byte_size(password)})
+        false
+      end
+
+      def no_user_verify(_options) do
+        send(self(), :seen_dummy_verify)
+        false
+      end
+    end
+
+    opts = [log_rounds: 10, backend: InspectingBcryptBackend]
+    body = String.duplicate(".", 53)
+    long_in_ceiling = String.duplicate("a", 500)
+
+    refute BcryptHasher.verify(long_in_ceiling, "$2b$10$" <> body, opts)
+    assert_received {:seen_password_bytes, 72}
+
+    refute BcryptHasher.verify(long_in_ceiling, "$2y$10$" <> body, opts)
+    assert_received {:seen_password_bytes, 72}
+
+    # $2a$ inputs below 255 bytes reach the backend; 255+ bytes are refused via
+    # dummy work rather than hitting bcrypt_elixir's (uint8_t)(strlen + 1) wrap.
+    below_2a_wrap = String.duplicate("a", 254)
+    refute BcryptHasher.verify(below_2a_wrap, "$2a$10$" <> body, opts)
+    assert_received {:seen_password_bytes, 254}
+
+    for wrapped <- [String.duplicate("a", 255), long_in_ceiling] do
+      refute BcryptHasher.verify(wrapped, "$2a$10$" <> body, opts)
+      assert_received :seen_dummy_verify
+      refute_received {:seen_password_bytes, _}
+    end
+
+    over_ceiling = String.duplicate("a", Hasher.max_password_bytes() + 1)
+    refute BcryptHasher.verify(over_ceiling, "$2b$10$" <> body, opts)
+    assert_received :seen_dummy_verify
+    refute_received {:seen_password_bytes, _}
+  end
+
+  test "bcrypt verify/3 refuses >=255-byte inputs against degenerate $2a$ hashes" do
+    salt = Bcrypt.Base.gensalt_nif(:crypto.strong_rand_bytes(16), 10, ?a)
+    stored = Bcrypt.Base.hash_password(String.duplicate("a", 255), salt)
+
+    # Confirm the underlying backend collapses >=255-byte $2a$ inputs to key[0],
+    # and verify Digestif refuses them via dummy work instead of matching.
+    assert Bcrypt.verify_pass("a" <> String.duplicate("Q", 900), stored)
+    refute BcryptHasher.verify("a" <> String.duplicate("Q", 900), stored, log_rounds: 10)
+    refute BcryptHasher.verify(String.duplicate("a", 255), stored, log_rounds: 10)
+  end
+
   test "configuration rejects alias collisions between hashers" do
     assert_raise ArgumentError, ~r/must be unique/, fn ->
       Hasher.validate_set!(

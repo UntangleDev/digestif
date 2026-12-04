@@ -160,6 +160,44 @@ defmodule Digestif.HasherTest do
     def needs_rehash?(_encoded_hash, mode: :non_boolean), do: :yes
   end
 
+  defmodule LargeLimitHasher do
+    @behaviour Digestif.Hasher
+
+    @impl true
+    def password_byte_limit, do: 10_000
+
+    @impl true
+    def hash(_value, _options), do: {:ok, "$large-limit$hash"}
+
+    @impl true
+    def verify(_value, _encoded_hash, _options), do: false
+
+    @impl true
+    def no_user_verify(value, _options) do
+      send(self(), {:large_limit_no_user, byte_size(value)})
+      false
+    end
+  end
+
+  defmodule TrackingLegacyHasher do
+    @behaviour Digestif.Hasher
+
+    @impl true
+    def algorithm, do: "tracking-legacy"
+
+    @impl true
+    def hash(_value, _options), do: {:ok, "$tracking-legacy$hash"}
+
+    @impl true
+    def verify(_value, _encoded_hash, _options), do: false
+
+    @impl true
+    def no_user_verify(value, _options) do
+      send(self(), {:tracking_legacy_no_user, byte_size(value)})
+      false
+    end
+  end
+
   describe "validate!/1" do
     test "rejects malformed tuples, non-keyword options, unloaded modules, and missing callbacks" do
       assert_raise ArgumentError, ~r/\{module, options\} tuple/, fn ->
@@ -242,6 +280,46 @@ defmodule Digestif.HasherTest do
         hasher = {FaultyRehashHasher, [mode: mode]}
         refute Hasher.needs_rehash?("$faulty-rehash$hash", hasher, hasher)
       end
+    end
+  end
+
+  describe "password byte bounds" do
+    test "password_byte_limit/1 caps declared limits at the defensive ceiling" do
+      ceiling = Hasher.max_password_bytes()
+
+      assert Hasher.password_byte_limit({TestHasher, []}) == ceiling
+      assert Hasher.password_byte_limit({LargeLimitHasher, []}) == ceiling
+      assert Hasher.password_byte_limit({Digestif.Bcrypt, [log_rounds: 10]}) == 72
+    end
+
+    test "verify_with_hashers/4 and no_user_verify/2 bound oversized passwords via dummy work" do
+      oversized = String.duplicate("a", Hasher.max_password_bytes() + 1)
+
+      assert :error =
+               Hasher.verify_with_hashers(
+                 oversized,
+                 "$large-limit$hash",
+                 {LargeLimitHasher, []},
+                 []
+               )
+
+      assert_received {:large_limit_no_user, 0}
+
+      assert false == Hasher.no_user_verify(oversized, {LargeLimitHasher, []})
+      assert_received {:large_limit_no_user, 0}
+
+      # Oversized passwords against a legacy hash must execute the selected
+      # legacy hasher's dummy work, not the primary hasher's.
+      assert :error =
+               Hasher.verify_with_hashers(
+                 oversized,
+                 "$tracking-legacy$hash",
+                 {LargeLimitHasher, []},
+                 [{TrackingLegacyHasher, []}]
+               )
+
+      assert_received {:tracking_legacy_no_user, 0}
+      refute_received {:large_limit_no_user, _}
     end
   end
 end

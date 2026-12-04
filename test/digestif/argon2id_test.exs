@@ -246,4 +246,28 @@ defmodule Digestif.Argon2idTest do
       Argon2id.validate_options!(backend: Digestif.MissingArgon2Backend)
     end
   end
+
+  test "passwords exceeding the maximum byte ceiling are rejected" do
+    max_bytes = Digestif.Hasher.max_password_bytes()
+    at_limit = String.duplicate("a", max_bytes)
+    over_limit = at_limit <> "a"
+
+    assert {:ok, encoded} = Argon2id.hash(at_limit, @test_options)
+    assert Argon2id.verify(at_limit, encoded, @test_options)
+
+    assert_raise ArgumentError, ~r/#{max_bytes} bytes/, fn ->
+      Argon2id.hash(over_limit, @test_options)
+    end
+
+    Process.register(self(), :argon2_backend_probe)
+
+    on_exit(fn ->
+      Process.whereis(:argon2_backend_probe) && Process.unregister(:argon2_backend_probe)
+    end)
+
+    recording_opts = Keyword.put(@test_options, :backend, Digestif.RecordingArgon2Backend)
+    refute Argon2id.verify(over_limit, encoded, recording_opts)
+    assert_received {:argon2_backend, :no_user_verify}
+    refute_received {:argon2_backend, {:verify_pass, _}}
+  end
 end
