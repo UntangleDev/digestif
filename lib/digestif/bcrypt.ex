@@ -100,7 +100,7 @@ defmodule Digestif.Bcrypt do
     backend = backend!(normalized.backend)
     validate_hash_password!(password)
 
-    encoded = apply(backend, :hash_pwd_salt, [password, [log_rounds: normalized.log_rounds]])
+    encoded = backend.hash_pwd_salt(password, log_rounds: normalized.log_rounds)
     {:ok, ensure_bcrypt!(encoded)}
   end
 
@@ -182,13 +182,13 @@ defmodule Digestif.Bcrypt do
   end
 
   defp verify_parsed(backend, password, backend_hash, normalized) do
-    apply(backend, :verify_pass, [password, backend_hash])
+    backend.verify_pass(password, backend_hash)
   rescue
     ArgumentError -> dummy_verify(backend, normalized)
   end
 
   defp dummy_verify(backend, normalized) do
-    apply(backend, :no_user_verify, [[log_rounds: normalized.log_rounds]])
+    backend.no_user_verify(log_rounds: normalized.log_rounds)
   end
 
   defp backend!(backend) when is_atom(backend) do
