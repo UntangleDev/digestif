@@ -11,6 +11,10 @@
   password byte length accepted by the configured primary hasher.
 - Added `Digestif.validate_config/0` returning `:ok | {:error, %ArgumentError{}}`
   for explicit startup configuration validation.
+- Added lightweight `:telemetry` span events (`[:digestif, :hash | :verify |
+  :no_user_verify, :start | :stop | :exception]`) with non-sensitive metadata
+  and redacted `:exception` reasons and stacktrace arities (adds `:telemetry`
+  as a runtime dependency).
 
 ### Changed
 

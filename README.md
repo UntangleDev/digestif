@@ -134,6 +134,10 @@ case Digestif.Hasher.verify_with_hashers(password, stored_hash, primary, legacy)
 end
 ```
 
+## Telemetry
+
+Digestif emits `:telemetry` span events (`[:digestif, :hash | :verify | :no_user_verify, :start | :stop | :exception]`) with non-sensitive metadata (`algorithm`, `legacy?`, `outcome`) and redacted `:exception` reasons and stacktrace arities. Passwords, stored hashes, salts, and digests are never included in telemetry events (note that re-raised exceptions themselves still carry standard BEAM details). See `Digestif` module documentation for exact entry points and event shapes.
+
 ## License
 
 MIT

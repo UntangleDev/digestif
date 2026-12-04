@@ -24,6 +24,8 @@ defmodule Digestif.Hasher do
   and rehash.
   """
 
+  alias Digestif.Telemetry
+
   @type t :: {module(), keyword()}
 
   # Defensive ceiling on password byte size enforced across the facade,
@@ -138,32 +140,41 @@ defmodule Digestif.Hasher do
   def verify_with_hashers(value, encoded_hash, primary, legacy_hashers)
       when is_binary(value) and is_binary(encoded_hash) do
     validate_set!(primary, legacy_hashers)
-    selected = selected_hasher(encoded_hash, primary, legacy_hashers)
+    {module, options} = selected = selected_hasher(encoded_hash, primary, legacy_hashers)
+    legacy? = selected != primary
 
-    if byte_size(value) > @max_password_bytes do
-      no_user_verify("", selected)
-      :error
-    else
-      {module, options} = selected
-
-      case module.verify(value, encoded_hash, options) do
-        true ->
-          {:ok, {module, options}}
-
-        false ->
-          :error
-
-        _invalid ->
-          raise "hasher #{inspect(module)} returned a non-boolean result from verify/3; " <>
-                  "fix verify/3 to return true or false"
-      end
-    end
+    Telemetry.span_verify(module, legacy?, fn ->
+      run_verify!(module, value, encoded_hash, options)
+    end)
   end
 
   # Raise inside a matched clause so a non-binary stored hash never dumps the
   # plaintext password into a FunctionClauseError stacktrace.
   def verify_with_hashers(_value, _encoded_hash, _primary, _legacy_hashers) do
     raise ArgumentError, "value and encoded_hash must be binaries"
+  end
+
+  defp run_verify!(module, value, _encoded_hash, options)
+       when byte_size(value) > @max_password_bytes do
+    # Run the selected hasher's dummy work directly inside this :verify span
+    # rather than calling no_user_verify/2, so metrics record one :verify
+    # operation with outcome: :error instead of nested spans.
+    run_no_user_verify!(module, "", options)
+    :error
+  end
+
+  defp run_verify!(module, value, encoded_hash, options) do
+    case module.verify(value, encoded_hash, options) do
+      true ->
+        {:ok, {module, options}}
+
+      false ->
+        :error
+
+      _invalid ->
+        raise "hasher #{inspect(module)} returned a non-boolean result from verify/3; " <>
+                "fix verify/3 to return true or false"
+    end
   end
 
   @doc """
@@ -179,7 +190,17 @@ defmodule Digestif.Hasher do
     validate!(primary)
     bounded = if byte_size(value) > @max_password_bytes, do: "", else: value
 
-    case module.no_user_verify(bounded, options) do
+    Telemetry.span_no_user_verify(module, fn ->
+      run_no_user_verify!(module, bounded, options)
+    end)
+  end
+
+  def no_user_verify(_value, _primary) do
+    raise ArgumentError, "value must be a binary and primary must be a {module, options} tuple"
+  end
+
+  defp run_no_user_verify!(module, value, options) do
+    case module.no_user_verify(value, options) do
       false ->
         false
 
@@ -187,10 +208,6 @@ defmodule Digestif.Hasher do
         raise "hasher #{inspect(module)} returned a non-false result from no_user_verify/2; " <>
                 "fix no_user_verify/2 to always return false"
     end
-  end
-
-  def no_user_verify(_value, _primary) do
-    raise ArgumentError, "value must be a binary and primary must be a {module, options} tuple"
   end
 
   @doc """
