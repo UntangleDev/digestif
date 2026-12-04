@@ -145,6 +145,32 @@ defmodule Digestif.Hasher do
   end
 
   @doc """
+  Runs the primary hasher's dummy verification work and returns `false`.
+
+  Use this when an account lookup finds no stored hash (e.g., an unknown user
+  or an account without a password) so missing-account and wrong-password
+  responses perform comparable work. A hasher that returns anything other than
+  literal `false` raises rather than authenticating the caller.
+  """
+  @spec no_user_verify(String.t(), t()) :: false
+  def no_user_verify(value, {module, options} = primary) when is_binary(value) do
+    validate!(primary)
+
+    case module.no_user_verify(value, options) do
+      false ->
+        false
+
+      _invalid ->
+        raise "hasher #{inspect(module)} returned a non-false result from no_user_verify/2; " <>
+                "fix no_user_verify/2 to always return false"
+    end
+  end
+
+  def no_user_verify(_value, _primary) do
+    raise ArgumentError, "value must be a binary and primary must be a {module, options} tuple"
+  end
+
+  @doc """
   Returns whether a verified hash should be replaced by the primary hasher.
 
   A hash verified by a legacy hasher always needs rehashing. For the primary

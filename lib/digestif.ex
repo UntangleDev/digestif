@@ -2,11 +2,17 @@ defmodule Digestif do
   @moduledoc """
   Password hashing with secure defaults and a small public API.
 
-  The common case is deliberately three functions:
+  The common case is deliberately compact:
 
       hash = Digestif.hash("correct horse battery staple")
       true = Digestif.verify?("correct horse battery staple", hash)
       false = Digestif.needs_rehash?(hash)
+
+  When an account lookup returns no stored hash (for example, an unknown
+  user), call `no_user_verify/1` so missing accounts perform the same work
+  as a wrong password:
+
+      false = Digestif.no_user_verify("correct horse battery staple")
 
   Argon2id with 32 MiB of memory, two iterations, and one lane is the
   default. Select a different primary hasher or declare legacy hashers in
@@ -81,6 +87,21 @@ defmodule Digestif do
   # (e.g. an OAuth-only user), which would otherwise log the plaintext password.
   def verify?(_value, _encoded_hash) do
     raise ArgumentError, "value and encoded_hash must be binaries"
+  end
+
+  @doc """
+  Performs the configured primary hasher's dummy verification work and returns `false`.
+
+  Call this when an account lookup finds no user or no stored password hash
+  so missing-account and wrong-password paths take comparable time.
+  """
+  @spec no_user_verify(String.t()) :: false
+  def no_user_verify(value) when is_binary(value) do
+    Hasher.no_user_verify(value, primary_hasher())
+  end
+
+  def no_user_verify(_value) do
+    raise ArgumentError, "value must be a binary"
   end
 
   @doc """
