@@ -15,6 +15,13 @@ defmodule Digestif.Hasher do
   Use the simpler `Digestif` facade in ordinary applications. This module is
   the extension and integration boundary for authentication libraries and
   custom hashers.
+
+  ## Timing during legacy migration
+
+  Dummy work runs at the configured cost, so latency matches only for stored
+  hashes of that same algorithm and cost. Accounts on a legacy algorithm or a
+  pre-upgrade work factor remain distinguishable by timing until they log in
+  and rehash.
   """
 
   @type t :: {module(), keyword()}
@@ -91,12 +98,12 @@ defmodule Digestif.Hasher do
   @callback needs_rehash?(encoded_hash :: String.t(), options :: keyword()) :: boolean()
 
   @doc """
-  Returns `:ok` for a valid `options` list, or raises to reject it.
+  Returns `:ok` for a valid `options` list, or raises `ArgumentError` to reject it.
 
-  Runs at configuration time, before any password is hashed, so a
-  misconfiguration fails at startup rather than at the first login. This is the
-  boundary check that lets `c:hash/2` and `c:verify/3` trust the options they
-  are given.
+  Runs before hashing or verification — and during application startup when
+  the host validates its configuration — so a misconfiguration fails early
+  rather than silently minting an unusable hash. This is the boundary check
+  that lets `c:hash/2` and `c:verify/3` trust the options they are given.
   """
   @callback validate_options!(options :: keyword()) :: :ok
 

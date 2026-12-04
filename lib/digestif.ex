@@ -51,12 +51,12 @@ defmodule Digestif do
   """
   @spec hash(String.t()) :: String.t()
   def hash(value) when is_binary(value) do
-    {module, _configured_options} = hasher = primary_hasher()
+    {module, options} = hasher = primary_hasher()
     # password_byte_limit/1 also validates the hasher tuple and its options.
     limit = Hasher.password_byte_limit(hasher)
     Hasher.ensure_password_length!(value, limit)
 
-    case module.hash(value, elem(hasher, 1)) do
+    case module.hash(value, options) do
       {:ok, encoded_hash} when is_binary(encoded_hash) ->
         encoded_hash
 
@@ -80,11 +80,9 @@ defmodule Digestif do
   """
   @spec verify?(String.t(), String.t()) :: boolean()
   def verify?(value, encoded_hash) when is_binary(value) and is_binary(encoded_hash) do
-    {primary, legacy_hashers} = configured_hashers()
-
     match?(
       {:ok, _hasher},
-      Hasher.verify_with_hashers(value, encoded_hash, primary, legacy_hashers)
+      Hasher.verify_with_hashers(value, encoded_hash, primary_hasher(), legacy_hashers())
     )
   end
 
@@ -136,14 +134,38 @@ defmodule Digestif do
     Hasher.password_byte_limit(primary_hasher())
   end
 
+  @doc """
+  Validates the configured `:hasher` and `:legacy_hashers` application
+  environment, returning `:ok` or `{:error, %ArgumentError{}}`.
+
+  Call `:ok = Digestif.validate_config()` in the host application's
+  `Application.start/2` so misconfigurations fail at startup rather than at
+  the first login.
+  """
+  @spec validate_config() :: :ok | {:error, %ArgumentError{}}
+  def validate_config do
+    configured_hashers()
+    :ok
+  rescue
+    # Intentional rescue: convert the raising validate_set!/2 and
+    # c:Digestif.Hasher.validate_options!/1 contract (ArgumentError) into a
+    # tagged tuple, dropping the stacktrace because the error message fully
+    # describes the invalid configuration.
+    error in ArgumentError -> {:error, error}
+  end
+
   defp configured_hashers do
     primary = primary_hasher()
-    legacy_hashers = Application.get_env(:digestif, :legacy_hashers, [])
-    Hasher.validate_set!(primary, legacy_hashers)
-    {primary, legacy_hashers}
+    legacy = legacy_hashers()
+    Hasher.validate_set!(primary, legacy)
+    {primary, legacy}
   end
 
   defp primary_hasher do
     Application.get_env(:digestif, :hasher, @default_hasher)
+  end
+
+  defp legacy_hashers do
+    Application.get_env(:digestif, :legacy_hashers, [])
   end
 end
