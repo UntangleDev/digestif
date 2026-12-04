@@ -228,4 +228,19 @@ defmodule Digestif.PBKDF2Test do
       PBKDF2.validate_options!(backend: Digestif.NoSuchPbkdf2Backend)
     end
   end
+
+  test "passwords exceeding the maximum byte ceiling are rejected" do
+    max_bytes = Digestif.Hasher.max_password_bytes()
+    at_limit = String.duplicate("a", max_bytes)
+    over_limit = at_limit <> "a"
+
+    assert {:ok, encoded} = PBKDF2.hash(at_limit, [])
+    assert PBKDF2.verify(at_limit, encoded, [])
+    refute PBKDF2.verify(over_limit, encoded, [])
+    refute PBKDF2.no_user_verify(over_limit, [])
+
+    assert_raise ArgumentError, ~r/#{max_bytes} bytes/, fn ->
+      PBKDF2.hash(over_limit, [])
+    end
+  end
 end

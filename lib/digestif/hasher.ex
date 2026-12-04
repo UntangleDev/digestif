@@ -19,6 +19,11 @@ defmodule Digestif.Hasher do
 
   @type t :: {module(), keyword()}
 
+  # Defensive ceiling on password byte size enforced across the facade,
+  # dispatcher, and bundled adapters to prevent memory/CPU amplification on
+  # unbounded inputs while staying well above password-length standards.
+  @max_password_bytes 4_096
+
   @doc """
   Hashes `value` under `options`, returning `{:ok, encoded_hash}`.
 
@@ -99,9 +104,12 @@ defmodule Digestif.Hasher do
   Returns the number of leading password bytes this algorithm distinguishes.
 
   Implement it only for an algorithm that truncates — bcrypt at 72 bytes. A
-  host that makes such a hasher primary must cap accepted passwords at this
-  limit; otherwise two distinct passwords sharing a prefix verify
-  interchangeably. Omitting the callback declares no limit.
+  host that makes such a hasher primary should cap accepted passwords at
+  `password_byte_limit/1` (or `Digestif.password_byte_limit/0`): bundled
+  adapters such as `Digestif.Bcrypt` raise in `c:hash/2` rather than silently
+  truncating, and a custom truncating adapter would otherwise verify distinct
+  passwords sharing a prefix interchangeably. Omitting the callback declares
+  no algorithm-specific truncation limit (the defensive ceiling still applies).
   """
   @callback password_byte_limit() :: pos_integer()
 
@@ -123,18 +131,25 @@ defmodule Digestif.Hasher do
   def verify_with_hashers(value, encoded_hash, primary, legacy_hashers)
       when is_binary(value) and is_binary(encoded_hash) do
     validate_set!(primary, legacy_hashers)
-    {module, options} = selected_hasher(encoded_hash, primary, legacy_hashers)
+    selected = selected_hasher(encoded_hash, primary, legacy_hashers)
 
-    case module.verify(value, encoded_hash, options) do
-      true ->
-        {:ok, {module, options}}
+    if byte_size(value) > @max_password_bytes do
+      no_user_verify("", selected)
+      :error
+    else
+      {module, options} = selected
 
-      false ->
-        :error
+      case module.verify(value, encoded_hash, options) do
+        true ->
+          {:ok, {module, options}}
 
-      _invalid ->
-        raise "hasher #{inspect(module)} returned a non-boolean result from verify/3; " <>
-                "fix verify/3 to return true or false"
+        false ->
+          :error
+
+        _invalid ->
+          raise "hasher #{inspect(module)} returned a non-boolean result from verify/3; " <>
+                  "fix verify/3 to return true or false"
+      end
     end
   end
 
@@ -155,8 +170,9 @@ defmodule Digestif.Hasher do
   @spec no_user_verify(String.t(), t()) :: false
   def no_user_verify(value, {module, options} = primary) when is_binary(value) do
     validate!(primary)
+    bounded = if byte_size(value) > @max_password_bytes, do: "", else: value
 
-    case module.no_user_verify(value, options) do
+    case module.no_user_verify(bounded, options) do
       false ->
         false
 
@@ -270,15 +286,34 @@ defmodule Digestif.Hasher do
   end
 
   @doc """
-  Returns a hasher's declared password byte limit, or `nil` when unlimited.
+  Returns the effective maximum password byte length accepted for `hasher`.
+
+  This is the smaller of the hasher's `c:password_byte_limit/0` (for
+  algorithms that truncate, such as bcrypt) and Digestif's defensive
+  password ceiling.
   """
-  @spec password_byte_limit(t()) :: pos_integer() | nil
+  @spec password_byte_limit(t()) :: pos_integer()
   def password_byte_limit({module, _options} = hasher) do
     validate!(hasher)
 
     if function_exported?(module, :password_byte_limit, 0),
-      do: module.password_byte_limit(),
-      else: nil
+      do: min(module.password_byte_limit(), @max_password_bytes),
+      else: @max_password_bytes
+  end
+
+  @doc false
+  @spec max_password_bytes() :: pos_integer()
+  def max_password_bytes, do: @max_password_bytes
+
+  @doc false
+  @spec ensure_password_length!(binary(), pos_integer()) :: :ok
+  def ensure_password_length!(password, limit \\ @max_password_bytes)
+      when is_binary(password) and is_integer(limit) and limit > 0 do
+    if byte_size(password) > limit do
+      raise ArgumentError, "password must not exceed #{limit} bytes"
+    end
+
+    :ok
   end
 
   @doc false

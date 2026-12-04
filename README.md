@@ -88,6 +88,7 @@ password bytes.
 Every bundled adapter:
 
 - validates options before use;
+- bounds password byte length (query the active cap with `Digestif.password_byte_limit/0`; bcrypt `hash/2` also rejects NUL bytes);
 - bounds encoded-hash length and attacker-controlled verification cost;
 - performs configured dummy work for malformed or over-budget hashes;
 - emits self-describing hashes; and

@@ -43,13 +43,18 @@ defmodule Digestif do
   Hashes a value with the configured primary hasher.
 
   Work factors come from application configuration so hashing and
-  verification share one resource budget. Invalid configuration and backend
-  failures raise rather than returning an unusable hash.
+  verification share one resource budget. Raises `ArgumentError` if `value`
+  exceeds `password_byte_limit/0`, so host applications should validate
+  password length before calling `hash/1` (for example in a changeset) rather
+  than surfacing a 500 error. Invalid configuration and backend failures also
+  raise rather than returning an unusable hash.
   """
   @spec hash(String.t()) :: String.t()
   def hash(value) when is_binary(value) do
     {module, _configured_options} = hasher = primary_hasher()
-    Hasher.validate!(hasher)
+    # password_byte_limit/1 also validates the hasher tuple and its options.
+    limit = Hasher.password_byte_limit(hasher)
+    Hasher.ensure_password_length!(value, limit)
 
     case module.hash(value, elem(hasher, 1)) do
       {:ok, encoded_hash} when is_binary(encoded_hash) ->
@@ -116,6 +121,19 @@ defmodule Digestif do
     {primary, legacy_hashers} = configured_hashers()
     selected = Hasher.selected_hasher(encoded_hash, primary, legacy_hashers)
     Hasher.needs_rehash?(encoded_hash, selected, primary)
+  end
+
+  @doc """
+  Returns the effective maximum password byte length accepted by the
+  configured primary hasher.
+
+  This is the smaller of the primary algorithm's own truncation limit (for
+  example 72 bytes for `Digestif.Bcrypt`) and Digestif's defensive password
+  ceiling.
+  """
+  @spec password_byte_limit() :: pos_integer()
+  def password_byte_limit do
+    Hasher.password_byte_limit(primary_hasher())
   end
 
   defp configured_hashers do

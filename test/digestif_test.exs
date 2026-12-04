@@ -52,6 +52,28 @@ defmodule DigestifTest do
     def no_user_verify(_value, result: result), do: result
   end
 
+  defmodule EightByteTruncatingHasher do
+    @behaviour Digestif.Hasher
+
+    @impl true
+    def algorithm, do: "eight-byte"
+
+    @impl true
+    def password_byte_limit, do: 8
+
+    @impl true
+    def hash(value, _options), do: {:ok, "$eight-byte$" <> String.slice(value, 0, 8)}
+
+    @impl true
+    def verify(value, "$eight-byte$" <> stored, _options),
+      do: String.slice(value, 0, 8) == stored
+
+    def verify(_value, _encoded_hash, _options), do: false
+
+    @impl true
+    def no_user_verify(_value, _options), do: false
+  end
+
   setup do
     original_hasher = Application.get_env(:digestif, :hasher)
     original_legacy = Application.get_env(:digestif, :legacy_hashers)
@@ -208,6 +230,38 @@ defmodule DigestifTest do
     assert_raise ArgumentError, fn -> Digestif.Argon2id.no_user_verify(nil, []) end
     assert_raise ArgumentError, fn -> Digestif.Bcrypt.no_user_verify(nil, []) end
     assert Hasher.no_user_verify("password", {TestHasher, []}) == false
+  end
+
+  test "password_byte_limit/0 reports the effective cap enforced by hash/1" do
+    ceiling = Hasher.max_password_bytes()
+    assert Digestif.password_byte_limit() == ceiling
+
+    Application.put_env(:digestif, :hasher, {TestHasher, []})
+    assert Digestif.password_byte_limit() == ceiling
+
+    at_limit = String.duplicate("a", ceiling)
+    over_limit = at_limit <> "a"
+
+    hash = Digestif.hash(at_limit)
+    assert Digestif.verify?(at_limit, hash)
+    refute Digestif.verify?(over_limit, hash)
+
+    assert_raise ArgumentError, ~r/#{ceiling} bytes/, fn ->
+      Digestif.hash(over_limit)
+    end
+
+    Application.put_env(:digestif, :hasher, {Digestif.Bcrypt, [log_rounds: 10]})
+    assert Digestif.password_byte_limit() == 72
+
+    # The facade must enforce the effective password_byte_limit/0 even when a
+    # custom primary hasher declares a smaller limit and does not enforce it.
+    Application.put_env(:digestif, :hasher, {EightByteTruncatingHasher, []})
+    assert Digestif.password_byte_limit() == 8
+    assert Digestif.hash("12345678") == "$eight-byte$12345678"
+
+    assert_raise ArgumentError, ~r/8 bytes/, fn ->
+      Digestif.hash("12345678-alice-long-secret")
+    end
   end
 
   defp restore_env(key, nil), do: Application.delete_env(:digestif, key)

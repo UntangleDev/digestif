@@ -41,6 +41,8 @@ defmodule Digestif.PBKDF2 do
 
   @behaviour Digestif.Hasher
 
+  alias Digestif.Hasher
+
   @algorithm "pbkdf2-sha256"
 
   @default_iterations 600_000
@@ -75,6 +77,7 @@ defmodule Digestif.PBKDF2 do
   @impl true
   def hash(password, options) when is_binary(password) and is_list(options) do
     normalized = normalize_options!(options)
+    Hasher.ensure_password_length!(password)
     salt = :crypto.strong_rand_bytes(@salt_len)
     digest = derive(password, salt, normalized.iterations)
 
@@ -90,9 +93,13 @@ defmodule Digestif.PBKDF2 do
       when is_binary(password) and is_binary(encoded_hash) and is_list(options) do
     normalized = normalize_options!(options)
 
-    case preflight_hash(encoded_hash, normalized) do
-      {:ok, iterations} -> verify_preflighted(password, encoded_hash, iterations, normalized)
-      :error -> dummy_verify(password, normalized)
+    if byte_size(password) > Hasher.max_password_bytes() do
+      dummy_verify("", normalized)
+    else
+      case preflight_hash(encoded_hash, normalized) do
+        {:ok, iterations} -> verify_preflighted(password, encoded_hash, iterations, normalized)
+        :error -> dummy_verify(password, normalized)
+      end
     end
   end
 
@@ -104,7 +111,8 @@ defmodule Digestif.PBKDF2 do
   @impl true
   def no_user_verify(password, options) when is_binary(password) and is_list(options) do
     normalized = normalize_options!(options)
-    dummy_verify(password, normalized)
+    bounded = if byte_size(password) > Hasher.max_password_bytes(), do: "", else: password
+    dummy_verify(bounded, normalized)
   end
 
   def no_user_verify(_password, _options) do

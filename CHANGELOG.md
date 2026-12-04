@@ -7,9 +7,21 @@
 - Exposed `Digestif.no_user_verify/1` and `Digestif.Hasher.no_user_verify/2`
   for unknown-user timing defence, enforcing a literal `false` return
   contract.
+- Exposed `Digestif.password_byte_limit/0` returning the effective maximum
+  password byte length accepted by the configured primary hasher.
 
 ### Changed
 
+- **Breaking:** Enforced a defensive 4,096-byte password ceiling across
+  `Digestif.hash/1`, `Digestif.Hasher`, and bundled adapters (`hash` raises
+  `ArgumentError` above `Digestif.password_byte_limit/0`; verification fails
+  closed through the selected hasher's dummy work).
+- **Breaking:** `Digestif.Hasher.password_byte_limit/1` now always returns an
+  effective `pos_integer()` cap (`min(algorithm limit, 4096)`) rather than
+  `nil`.
+- **Breaking:** `Digestif.Bcrypt` `hash/2` now raises `ArgumentError` on
+  passwords longer than 72 bytes or containing NUL bytes (`<<0>>`) instead of
+  silently truncating them.
 - **Breaking:** `Digestif.Bcrypt` `:max_cost` now defaults to the configured
   `:log_rounds` instead of `16`, matching `Digestif.Argon2id` and
   `Digestif.PBKDF2`. Applications verifying legacy bcrypt hashes with a cost
@@ -32,6 +44,10 @@
 - Validated the full 60-byte bcrypt grammar (`04`..`31` cost and 53-character
   Base64 body) in `Digestif.Bcrypt` so malformed hashes and costs below `4`
   execute dummy work rather than fast-returning from `bcrypt_elixir`.
+- Bounded `$2b$`/`$2y$` passwords to 72 bytes before calling `bcrypt_elixir`
+  in `Digestif.Bcrypt` `verify/3` (preventing 16× BEAM heap amplification from
+  `:binary.bin_to_list/1`) and refused `$2a$` inputs of 255 bytes or more via
+  dummy work to prevent `bcrypt_elixir`'s 8-bit key-length wraparound.
 - Hardened `Digestif.Hasher` validation to check `algorithm_aliases/0`
   unconditionally (preventing alias collisions when a primary omits
   `algorithm/0`), require keyword-list options, and validate `primary_hasher`
