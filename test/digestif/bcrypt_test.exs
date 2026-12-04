@@ -60,6 +60,10 @@ defmodule Digestif.BcryptTest do
       BcryptHasher.validate_options!(backend: Digestif.NoSuchBcryptBackend)
     end
 
+    assert_raise ArgumentError, ~r/:backend must be a module/, fn ->
+      BcryptHasher.validate_options!(backend: "not-a-module")
+    end
+
     assert :ok = BcryptHasher.validate_options!(log_rounds: 10)
   end
 
@@ -101,6 +105,7 @@ defmodule Digestif.BcryptTest do
     {:ok, stronger} = BcryptHasher.hash(@password, log_rounds: 11)
 
     refute BcryptHasher.needs_rehash?(hash, log_rounds: 10)
+    assert BcryptHasher.needs_rehash?(hash)
     assert BcryptHasher.needs_rehash?(hash, log_rounds: 11)
     refute BcryptHasher.needs_rehash?(stronger, log_rounds: 10, max_cost: 11)
     assert BcryptHasher.needs_rehash?(stronger, log_rounds: 10, max_cost: 10)
@@ -219,5 +224,38 @@ defmodule Digestif.BcryptTest do
         ]
       )
     end
+  end
+
+  defmodule BrokenBcryptBackend do
+    def hash_pwd_salt(_password, _options), do: Process.get(:broken_bcrypt_output)
+
+    def verify_pass(_password, _hash) do
+      raise ArgumentError, "malformed backend input"
+    end
+
+    def no_user_verify(_options) do
+      send(self(), :broken_bcrypt_dummy)
+      false
+    end
+  end
+
+  test "hash/2 rejects unexpected backend encodings" do
+    opts = [log_rounds: 10, backend: BrokenBcryptBackend]
+
+    for unexpected <- ["$2b$10$too-short", "$2a$10$" <> String.duplicate(".", 53)] do
+      Process.put(:broken_bcrypt_output, unexpected)
+
+      assert_raise ArgumentError, ~r/unexpected hash format/, fn ->
+        BcryptHasher.hash(@password, opts)
+      end
+    end
+  end
+
+  test "verify/3 falls back to dummy work on backend ArgumentError" do
+    opts = [log_rounds: 10, backend: BrokenBcryptBackend]
+    valid_shape = "$2b$10$" <> String.duplicate(".", 53)
+
+    refute BcryptHasher.verify(@password, valid_shape, opts)
+    assert_received :broken_bcrypt_dummy
   end
 end

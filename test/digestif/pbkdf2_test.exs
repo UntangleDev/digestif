@@ -38,6 +38,7 @@ defmodule Digestif.PBKDF2Test do
     refute String.contains?(digest, ["+", "="])
     assert PBKDF2.verify(@password, encoded, [])
     refute PBKDF2.verify("wrong password", encoded, [])
+    refute PBKDF2.needs_rehash?(encoded)
     refute PBKDF2.needs_rehash?(encoded, [])
     assert PBKDF2.needs_rehash?(encoded, iterations: 700_000)
   end
