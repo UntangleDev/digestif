@@ -15,6 +15,10 @@ Digestif.verify?("correct horse battery staple", hash)
 
 Digestif.needs_rehash?(hash)
 #=> false
+
+# When no user or stored hash exists, run dummy work to avoid timing leaks:
+Digestif.no_user_verify("correct horse battery staple")
+#=> false
 ```
 
 The default is Argon2id with 32 MiB of memory, two iterations, and one lane:

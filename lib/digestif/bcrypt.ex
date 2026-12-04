@@ -13,12 +13,13 @@ defmodule Digestif.Bcrypt do
   remains available for environments that specifically require it.
 
   `:log_rounds` (default `12`, floor `10`) is the cost used for new hashes
-  and dummy work. `:max_cost` (default `16`, ceiling `31`) bounds the cost
-  accepted from stored hashes before the backend is invoked, so a stored
-  hash cannot request effectively unbounded work; raise it only if a legacy
-  database legitimately holds stronger hashes. `:log_rounds` must not
-  exceed `:max_cost` — such a configuration would mint hashes its own
-  verifier rejects.
+  and dummy work. `:max_cost` defaults to the configured `:log_rounds`
+  (ceiling `31`) and bounds the cost accepted from stored hashes before the
+  backend is invoked, so a stored hash cannot request more work than a login
+  this configuration already pays for; raise it explicitly only if a legacy
+  database legitimately holds stronger hashes. `:log_rounds` must not exceed
+  `:max_cost` — such a configuration would mint hashes its own verifier
+  rejects.
 
   ## Trust boundary
 
@@ -26,12 +27,11 @@ defmodule Digestif.Bcrypt do
   network input. This adapter is a minimal resource preflight, defence in
   depth for corrupted, imported, or unexpectedly modified values: every
   bcrypt-family encoding is exactly 60 bytes, so the preflight checks that
-  fixed length, reads the prefix and two-digit cost it needs for dispatch,
-  `$2y$` normalization, and the `:max_cost` decision, and hands everything
-  else to `bcrypt_elixir`, which owns complete format parsing and
-  cryptographic validation. Values the preflight rejects fail closed after
-  the configured dummy work; malformed values that fit the length and cost
-  bounds are the backend's to reject.
+  fixed length, validates the family prefix, cost (`04`..`31`), and 53-byte
+  bcrypt Base64 body before `$2y$` normalization and the `:max_cost`
+  decision, and hands valid-format hashes within budget to `bcrypt_elixir`.
+  Values the preflight rejects fail closed after the configured dummy work so
+  `bcrypt_elixir` never fast-rejects malformed inputs without running Blowfish.
 
   Bcrypt distinguishes only the first 72 bytes of a password, and the
   adapter declares that limit through `password_byte_limit/0`. A host that
@@ -47,18 +47,18 @@ defmodule Digestif.Bcrypt do
   @backend Bcrypt
 
   # Every bcrypt-family encoding is exactly this long: prefix, two-digit
-  # cost, and the 53-character salt-plus-digest body the backend validates.
+  # cost, and the 53-character bcrypt Base64 salt-plus-digest body.
   @encoded_length 60
-  # Just enough fixed structure to read the fields Digestif needs: the
-  # family prefix for dispatch and $2y$ normalization, and the two-digit
-  # cost for the :max_cost decision.
-  @hash_prefix ~r"\A\$(2[aby])\$([0-9]{2})\$"
+  # Validate the full fixed 60-byte bcrypt grammar so malformed bodies and
+  # out-of-range costs take the configured dummy path instead of fast-returning
+  # from bcrypt_elixir's C NIF.
+  @hash_pattern ~r"\A\$(2[aby])\$([0-9]{2})\$[./A-Za-z0-9]{53}\z"
 
   @minimum_cost 4
   @maximum_cost 31
   @password_byte_limit 72
 
-  @default_options [backend: @backend, log_rounds: 12, max_cost: 16]
+  @default_options [backend: @backend, log_rounds: 12, max_cost: nil]
 
   @impl true
   def algorithm, do: @algorithm
@@ -80,6 +80,10 @@ defmodule Digestif.Bcrypt do
     {:ok, ensure_bcrypt!(encoded)}
   end
 
+  def hash(_password, _options) do
+    raise ArgumentError, "password must be a binary and options must be a keyword list"
+  end
+
   @impl true
   def verify(password, encoded_hash, options)
       when is_binary(password) and is_binary(encoded_hash) and is_list(options) do
@@ -95,10 +99,19 @@ defmodule Digestif.Bcrypt do
     end
   end
 
+  def verify(_password, _encoded_hash, _options) do
+    raise ArgumentError,
+          "password and encoded_hash must be binaries and options must be a keyword list"
+  end
+
   @impl true
-  def no_user_verify(_password, options) when is_list(options) do
+  def no_user_verify(password, options) when is_binary(password) and is_list(options) do
     normalized = normalize_options!(options)
     dummy_verify(backend!(normalized.backend), normalized)
+  end
+
+  def no_user_verify(_password, _options) do
+    raise ArgumentError, "password must be a binary and options must be a keyword list"
   end
 
   @doc """
@@ -159,7 +172,12 @@ defmodule Digestif.Bcrypt do
     options = Keyword.validate!(options, @default_options)
     backend = Keyword.fetch!(options, :backend)
     log_rounds = integer_option!(options, :log_rounds, 10, @maximum_cost)
-    max_cost = integer_option!(options, :max_cost, @minimum_cost, @maximum_cost)
+
+    max_cost =
+      case Keyword.fetch!(options, :max_cost) do
+        nil -> log_rounds
+        _configured -> integer_option!(options, :max_cost, @minimum_cost, @maximum_cost)
+      end
 
     if log_rounds > max_cost do
       raise ArgumentError,
@@ -195,14 +213,20 @@ defmodule Digestif.Bcrypt do
   defp parse_hash(encoded_hash) when byte_size(encoded_hash) != @encoded_length, do: :error
 
   defp parse_hash(encoded_hash) do
-    case Regex.run(@hash_prefix, encoded_hash, capture: :all_but_first) do
+    case Regex.run(@hash_pattern, encoded_hash, capture: :all_but_first) do
       [prefix, raw_cost] ->
-        {:ok,
-         %{
-           prefix: prefix,
-           cost: String.to_integer(raw_cost),
-           backend_hash: normalize_prefix(encoded_hash)
-         }}
+        cost = String.to_integer(raw_cost)
+
+        if cost >= @minimum_cost and cost <= @maximum_cost do
+          {:ok,
+           %{
+             prefix: prefix,
+             cost: cost,
+             backend_hash: normalize_prefix(encoded_hash)
+           }}
+        else
+          :error
+        end
 
       nil ->
         :error

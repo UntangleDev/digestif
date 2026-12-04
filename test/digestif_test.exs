@@ -20,6 +20,38 @@ defmodule DigestifTest do
     def no_user_verify(_value, _options), do: false
   end
 
+  defmodule InvalidHashResultHasher do
+    @behaviour Digestif.Hasher
+
+    @impl true
+    def algorithm, do: "invalid-hash"
+
+    @impl true
+    def hash(_value, result: result), do: result
+
+    @impl true
+    def verify(_value, _encoded_hash, _options), do: false
+
+    @impl true
+    def no_user_verify(_value, _options), do: false
+  end
+
+  defmodule NonFalseNoUserHasher do
+    @behaviour Digestif.Hasher
+
+    @impl true
+    def algorithm, do: "non-false-no-user"
+
+    @impl true
+    def hash(_value, _options), do: {:ok, "$non-false-no-user$hash"}
+
+    @impl true
+    def verify(_value, _encoded_hash, _options), do: false
+
+    @impl true
+    def no_user_verify(_value, result: result), do: result
+  end
+
   setup do
     original_hasher = Application.get_env(:digestif, :hasher)
     original_legacy = Application.get_env(:digestif, :legacy_hashers)
@@ -40,6 +72,7 @@ defmodule DigestifTest do
     assert String.starts_with?(hash, "$argon2id$v=19$m=32768,t=2,p=1$")
     assert Digestif.verify?("correct horse battery staple", hash)
     refute Digestif.verify?("wrong password", hash)
+    refute Digestif.no_user_verify("wrong password")
     refute Digestif.needs_rehash?(hash)
   end
 
@@ -104,6 +137,77 @@ defmodule DigestifTest do
 
     assert Hasher.selected_hasher(enormous, {TestHasher, []}, [{PBKDF2, []}]) ==
              {TestHasher, []}
+  end
+
+  test "invalid argument types raise ArgumentError without leaking passwords in stacktraces" do
+    secret = "SUPER_SECRET_PLAINTEXT_PASSWORD"
+
+    calls = [
+      fn -> Digestif.hash(nil) end,
+      fn -> Digestif.verify?(secret, nil) end,
+      fn -> Digestif.verify?(secret, 123) end,
+      fn -> Hasher.verify_with_hashers(secret, nil, {TestHasher, []}, []) end,
+      fn -> Digestif.Argon2id.hash(secret, :invalid) end,
+      fn -> Digestif.Argon2id.verify(secret, nil, []) end,
+      fn -> Digestif.Argon2id.no_user_verify(secret, :invalid) end,
+      fn -> Digestif.Bcrypt.hash(secret, :invalid) end,
+      fn -> Digestif.Bcrypt.verify(secret, nil, []) end,
+      fn -> Digestif.Bcrypt.no_user_verify(secret, :invalid) end,
+      fn -> Digestif.PBKDF2.hash(secret, :invalid) end,
+      fn -> Digestif.PBKDF2.verify(secret, nil, []) end,
+      fn -> Digestif.PBKDF2.no_user_verify(secret, :invalid) end
+    ]
+
+    for call <- calls do
+      try do
+        call.()
+        flunk("expected ArgumentError")
+      rescue
+        error in ArgumentError ->
+          formatted = Exception.format(:error, error, __STACKTRACE__)
+          refute String.contains?(formatted, secret)
+      end
+    end
+  end
+
+  test "invalid hash/2 results raise without inspecting the returned value" do
+    secret = "LEAKED_SECRET_PAYLOAD"
+    Application.put_env(:digestif, :hasher, {InvalidHashResultHasher, [result: {:error, secret}]})
+
+    try do
+      Digestif.hash("password")
+      flunk("expected RuntimeError")
+    rescue
+      error in RuntimeError ->
+        assert Exception.message(error) =~ "returned an invalid result from hash/2"
+        refute String.contains?(Exception.message(error), secret)
+    end
+  end
+
+  test "no_user_verify rejects non-false results and non-binary values" do
+    message =
+      "hasher #{inspect(NonFalseNoUserHasher)} returned a non-false result from no_user_verify/2; " <>
+        "fix no_user_verify/2 to always return false"
+
+    for result <- [true, nil, :ok, {:error, :nope}] do
+      hasher = {NonFalseNoUserHasher, [result: result]}
+
+      assert_raise RuntimeError, message, fn ->
+        Hasher.no_user_verify("password", hasher)
+      end
+
+      Application.put_env(:digestif, :hasher, hasher)
+
+      assert_raise RuntimeError, message, fn ->
+        Digestif.no_user_verify("password")
+      end
+    end
+
+    assert_raise ArgumentError, fn -> Digestif.no_user_verify(nil) end
+    assert_raise ArgumentError, fn -> Hasher.no_user_verify(nil, {TestHasher, []}) end
+    assert_raise ArgumentError, fn -> Digestif.Argon2id.no_user_verify(nil, []) end
+    assert_raise ArgumentError, fn -> Digestif.Bcrypt.no_user_verify(nil, []) end
+    assert Hasher.no_user_verify("password", {TestHasher, []}) == false
   end
 
   defp restore_env(key, nil), do: Application.delete_env(:digestif, key)

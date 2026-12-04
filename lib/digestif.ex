@@ -2,11 +2,17 @@ defmodule Digestif do
   @moduledoc """
   Password hashing with secure defaults and a small public API.
 
-  The common case is deliberately three functions:
+  The common case is deliberately compact:
 
       hash = Digestif.hash("correct horse battery staple")
       true = Digestif.verify?("correct horse battery staple", hash)
       false = Digestif.needs_rehash?(hash)
+
+  When an account lookup returns no stored hash (for example, an unknown
+  user), call `no_user_verify/1` so missing accounts perform the same work
+  as a wrong password:
+
+      false = Digestif.no_user_verify("correct horse battery staple")
 
   Argon2id with 32 MiB of memory, two iterations, and one lane is the
   default. Select a different primary hasher or declare legacy hashers in
@@ -49,9 +55,16 @@ defmodule Digestif do
       {:ok, encoded_hash} when is_binary(encoded_hash) ->
         encoded_hash
 
-      result ->
-        raise "hasher #{inspect(module)} returned invalid result: #{inspect(result)}"
+      _invalid ->
+        raise "hasher #{inspect(module)} returned an invalid result from hash/2; " <>
+                "fix hash/2 to return {:ok, encoded_hash}"
     end
+  end
+
+  # Catch non-binary inputs inside a matched clause so BEAM raises a sanitized
+  # ArgumentError rather than a FunctionClauseError carrying the raw argument.
+  def hash(_value) do
+    raise ArgumentError, "value must be a binary"
   end
 
   @doc """
@@ -68,6 +81,27 @@ defmodule Digestif do
       {:ok, _hasher},
       Hasher.verify_with_hashers(value, encoded_hash, primary, legacy_hashers)
     )
+  end
+
+  # Avoid FunctionClauseError when a caller passes a nil or non-binary hash
+  # (e.g. an OAuth-only user), which would otherwise log the plaintext password.
+  def verify?(_value, _encoded_hash) do
+    raise ArgumentError, "value and encoded_hash must be binaries"
+  end
+
+  @doc """
+  Performs the configured primary hasher's dummy verification work and returns `false`.
+
+  Call this when an account lookup finds no user or no stored password hash
+  so missing-account and wrong-password paths take comparable time.
+  """
+  @spec no_user_verify(String.t()) :: false
+  def no_user_verify(value) when is_binary(value) do
+    Hasher.no_user_verify(value, primary_hasher())
+  end
+
+  def no_user_verify(_value) do
+    raise ArgumentError, "value must be a binary"
   end
 
   @doc """

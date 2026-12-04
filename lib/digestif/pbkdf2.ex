@@ -81,6 +81,10 @@ defmodule Digestif.PBKDF2 do
     {:ok, encode_hash(normalized.iterations, salt, digest)}
   end
 
+  def hash(_password, _options) do
+    raise ArgumentError, "password must be a binary and options must be a keyword list"
+  end
+
   @impl true
   def verify(password, encoded_hash, options)
       when is_binary(password) and is_binary(encoded_hash) and is_list(options) do
@@ -92,10 +96,19 @@ defmodule Digestif.PBKDF2 do
     end
   end
 
+  def verify(_password, _encoded_hash, _options) do
+    raise ArgumentError,
+          "password and encoded_hash must be binaries and options must be a keyword list"
+  end
+
   @impl true
   def no_user_verify(password, options) when is_binary(password) and is_list(options) do
     normalized = normalize_options!(options)
     dummy_verify(password, normalized)
+  end
+
+  def no_user_verify(_password, _options) do
+    raise ArgumentError, "password must be a binary and options must be a keyword list"
   end
 
   @doc """
