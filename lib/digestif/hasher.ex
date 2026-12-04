@@ -178,6 +178,8 @@ defmodule Digestif.Hasher do
   """
   @spec needs_rehash?(String.t(), t(), t()) :: boolean()
   def needs_rehash?(encoded_hash, selected_hasher, primary_hasher) do
+    validate!(primary_hasher)
+
     if selected_hasher != primary_hasher do
       true
     else
@@ -196,6 +198,10 @@ defmodule Digestif.Hasher do
   """
   @spec validate!(t()) :: :ok
   def validate!({module, options}) when is_atom(module) and is_list(options) do
+    unless Keyword.keyword?(options) do
+      raise ArgumentError, "hasher options must be a keyword list"
+    end
+
     unless Code.ensure_loaded?(module) do
       raise ArgumentError, "hasher #{inspect(module)} could not be loaded"
     end
@@ -210,6 +216,12 @@ defmodule Digestif.Hasher do
          module.validate_options!(options) != :ok do
       raise ArgumentError,
             "hasher #{inspect(module)} validate_options!/1 must return :ok"
+    end
+
+    algorithms = declared_algorithms({module, options})
+
+    if length(algorithms) != length(Enum.uniq(algorithms)) do
+      raise ArgumentError, "hasher algorithm identifiers must be unique"
     end
 
     validate_password_byte_limit!(module)
@@ -305,17 +317,20 @@ defmodule Digestif.Hasher do
   defp take_algorithm(_remainder, _algorithm, _size), do: nil
 
   defp declared_algorithms({module, _options}) do
-    if function_exported?(module, :algorithm, 0) do
-      algorithm = module.algorithm()
+    primary_id =
+      if function_exported?(module, :algorithm, 0) do
+        algorithm = module.algorithm()
 
-      unless valid_algorithm?(algorithm) do
-        raise ArgumentError, "hasher #{inspect(module)} returned an invalid algorithm id"
+        unless valid_algorithm?(algorithm) do
+          raise ArgumentError, "hasher #{inspect(module)} returned an invalid algorithm id"
+        end
+
+        [algorithm]
+      else
+        []
       end
 
-      [algorithm | algorithm_aliases!(module)]
-    else
-      []
-    end
+    primary_id ++ algorithm_aliases!(module)
   end
 
   defp algorithm_aliases!(module) do
@@ -348,6 +363,10 @@ defmodule Digestif.Hasher do
     end
   end
 
+  # Intentional blanket rescue/catch: needs_rehash?/2 is an opportunistic
+  # post-login upgrade check. Configuration errors are already rejected above
+  # by validate!(primary_hasher), so a runtime fault inside a custom adapter's
+  # predicate should skip rehashing rather than abort an authenticated login.
   defp safely_needs_rehash(module, encoded_hash, options) do
     module.needs_rehash?(encoded_hash, options) == true
   rescue
