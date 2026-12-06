@@ -30,6 +30,39 @@ defmodule Digestif.Argon2id do
   Each budget dimension defaults to its configured cost and may not fall
   below it (every hash this configuration mints must stay verifiable).
 
+  ## Aligning work across Argon2id cost migrations
+
+  Because Argon2id's memory, pass, and lane dimensions do not decompose cleanly
+  into subtractive dummy calls, declare other active power-of-two cost profiles
+  via `:dummy_costs` while migrating work factors (or verifying stronger
+  imported hashes within `:verification_budget`):
+
+      {Digestif.Argon2id,
+       m_cost: 16, t_cost: 3, dummy_costs: [[m_cost: 15, t_cost: 2]]}
+
+  Omitted keys in each entry inherit the configured `:m_cost`, `:t_cost`, and
+  `:parallelism`. Each entry must be distinct from the configured cost and from
+  other entries, satisfy libargon2's minimums (`m_cost >= 3`, `t_cost >= 1`,
+  `parallelism >= 1`, and `2^m_cost >= 8 * parallelism`), and stay within
+  `:verification_budget`. Entries never mint new hashes and never widen the
+  verification budget.
+
+  On `no_user_verify/2` (and on malformed, over-budget, or oversized-password
+  verifications), this adapter runs dummy work sequentially for the configured
+  cost and every `:dummy_costs` entry. On a wrong-password failure against a
+  hash matching one of those profiles, it runs dummy work for all the other
+  profiles so both failure paths execute the same multiset of Argon2id calls.
+  Failed verifications of undeclared weaker hashes (or undeclared hashes with
+  higher `:parallelism`, which run across more threads) run all configured
+  dummy profiles so they do not fast-fail below unknown-user work; because
+  `argon2_elixir` only accepts power-of-two `:m_cost` exponents, imported
+  non-power-of-two memory settings cannot be listed as exact `:dummy_costs`
+  profiles and take this conservative path. Undeclared hashes with at least the
+  configured memory and passes and no higher parallelism skip the primary dummy
+  profile rather than piling it onto an already slower failure. Successful
+  verifications return `true` immediately without running extra dummy work.
+  Remove `:dummy_costs` entries once old hashes have migrated.
+
   ## Trust boundary
 
   Stored hashes are application-controlled database values, not untrusted
@@ -48,8 +81,11 @@ defmodule Digestif.Argon2id do
   native C heap outside BEAM accounting. Peak native memory is therefore
   roughly the number of dirty CPU schedulers (`+SDcpu`, one per logical core
   by default) times `2^m_cost` KiB for the largest `m_cost` a call may use —
-  the configured `m_cost` for `hash/2` and `no_user_verify/2`, or the
-  `:verification_budget` `m_cost` for `verify/3`. Calls beyond `+SDcpu` wait in the dirty-CPU run
+  the configured `m_cost` for `hash/2`, the largest configured or `:dummy_costs`
+  `m_cost` for `no_user_verify/2`, or the `:verification_budget` `m_cost` for
+  `verify/3`. `:dummy_costs` entries execute sequentially, so they do not stack
+  native memory allocations, but they do add to per-failure dirty-CPU scheduler
+  occupancy time. Calls beyond `+SDcpu` wait in the dirty-CPU run
   queue, raising login latency and delaying every other dirty-CPU NIF on the
   node. Size `:verification_budget` and `+SDcpu` to the node's memory, and
   rate-limit login attempts to bound the queue.
@@ -78,6 +114,12 @@ defmodule Digestif.Argon2id do
   @maximum_m_cost 21
   @maximum_t_cost 16
   @maximum_parallelism 8
+  # libargon2 floors for dummy work (validate_inputs requires m_cost >= 8 * lanes,
+  # t_cost >= 1, lanes >= 1). New hashes remain bound by the OWASP floors below.
+  @minimum_dummy_m_cost 3
+  @minimum_dummy_t_cost 1
+  @minimum_dummy_parallelism 1
+  @min_blocks_per_lane 8
   # The conventional salt and tag sizes minted hashes always use.
   @salt_len 16
   @hashlen 32
@@ -106,7 +148,8 @@ defmodule Digestif.Argon2id do
     t_cost: 2,
     m_cost: 15,
     parallelism: 1,
-    verification_budget: []
+    verification_budget: [],
+    dummy_costs: []
   ]
 
   @impl true
@@ -139,7 +182,7 @@ defmodule Digestif.Argon2id do
       dummy_verify(backend, normalized)
     else
       case parse_hash(encoded_hash, normalized) do
-        {:ok, parsed} -> verify_parsed(backend, password, parsed.phc_hash, normalized)
+        {:ok, parsed} -> verify_parsed(backend, password, parsed, normalized)
         :error -> dummy_verify(backend, normalized)
       end
     end
@@ -195,19 +238,68 @@ defmodule Digestif.Argon2id do
     :ok
   end
 
-  defp verify_parsed(backend, password, phc_hash, normalized) do
-    backend.verify_pass(password, phc_hash)
+  defp verify_parsed(backend, password, parsed, normalized) do
+    case call_verify_pass(backend, password, parsed.phc_hash) do
+      {:ok, true} ->
+        true
+
+      {:ok, false} ->
+        pad_failed_verify(backend, parsed, normalized)
+        false
+
+      {:ok, other} ->
+        other
+
+      :error ->
+        dummy_verify(backend, normalized)
+    end
+  end
+
+  defp call_verify_pass(backend, password, phc_hash) do
+    {:ok, backend.verify_pass(password, phc_hash)}
   rescue
     error in ArgumentError ->
       if error.message in @operational_errors do
         reraise error, __STACKTRACE__
       else
-        dummy_verify(backend, normalized)
+        :error
       end
   end
 
+  defp pad_failed_verify(backend, parsed, normalized) do
+    executed_key = {parsed.memory_kib, parsed.t_cost, parsed.parallelism}
+
+    remaining =
+      cond do
+        Enum.any?(normalized.profiles, &(&1.key == executed_key)) ->
+          Enum.reject(normalized.profiles, &(&1.key == executed_key))
+
+        # Higher parallelism spreads the same memory and pass work across more
+        # threads and can finish faster in wall-clock time, so only skip the
+        # primary dummy profile when memory and passes meet the configured cost
+        # without using more lanes.
+        parsed.memory_kib >= normalized.memory_kib and
+          parsed.t_cost >= normalized.t_cost and
+            parsed.parallelism <= normalized.parallelism ->
+          normalized.dummy_profiles
+
+        true ->
+          normalized.profiles
+      end
+
+    run_dummy_profiles(backend, remaining)
+  end
+
   defp dummy_verify(backend, normalized) do
-    backend.no_user_verify(normalized.backend_options)
+    run_dummy_profiles(backend, normalized.profiles)
+  end
+
+  defp run_dummy_profiles(backend, profiles) do
+    Enum.each(profiles, fn profile ->
+      backend.no_user_verify(profile.backend_options)
+    end)
+
+    false
   end
 
   defp backend!(backend) when is_atom(backend) do
@@ -239,14 +331,36 @@ defmodule Digestif.Argon2id do
         parallelism: parallelism
       )
 
+    budget_m_cost = budget_option!(budget, :m_cost, m_cost)
+    budget_t_cost = budget_option!(budget, :t_cost, t_cost)
+    budget_parallelism = budget_option!(budget, :parallelism, parallelism)
+    primary_profile = build_profile(m_cost, t_cost, parallelism)
+
+    dummy_profiles =
+      normalize_dummy_costs!(
+        Keyword.fetch!(options, :dummy_costs),
+        {m_cost, t_cost, parallelism},
+        {budget_m_cost, budget_t_cost, budget_parallelism},
+        primary_profile.key
+      )
+
     %{
       backend: backend,
       t_cost: t_cost,
       memory_kib: memory_kib,
       parallelism: parallelism,
-      budget_memory_kib: 1 <<< budget_option!(budget, :m_cost, m_cost),
-      budget_t_cost: budget_option!(budget, :t_cost, t_cost),
-      budget_parallelism: budget_option!(budget, :parallelism, parallelism),
+      budget_memory_kib: 1 <<< budget_m_cost,
+      budget_t_cost: budget_t_cost,
+      budget_parallelism: budget_parallelism,
+      backend_options: primary_profile.backend_options,
+      dummy_profiles: dummy_profiles,
+      profiles: [primary_profile | dummy_profiles]
+    }
+  end
+
+  defp build_profile(m_cost, t_cost, parallelism) do
+    %{
+      key: {1 <<< m_cost, t_cost, parallelism},
       backend_options: [
         t_cost: t_cost,
         m_cost: m_cost,
@@ -257,6 +371,70 @@ defmodule Digestif.Argon2id do
         format: :encoded
       ]
     }
+  end
+
+  defp normalize_dummy_costs!(raw_costs, defaults, budget_bounds, primary_key)
+       when is_list(raw_costs) do
+    profiles =
+      Enum.map(raw_costs, fn entry ->
+        normalize_dummy_cost_entry!(entry, defaults, budget_bounds)
+      end)
+
+    keys = [primary_key | Enum.map(profiles, & &1.key)]
+
+    if length(keys) != length(Enum.uniq(keys)) do
+      raise ArgumentError,
+            "Argon2id :dummy_costs entries must be distinct and differ from the configured cost"
+    end
+
+    profiles
+  end
+
+  defp normalize_dummy_costs!(_raw_costs, _defaults, _budget_bounds, _primary_key) do
+    raise ArgumentError, "Argon2id :dummy_costs must be a list of keyword lists"
+  end
+
+  defp normalize_dummy_cost_entry!(
+         entry,
+         {default_m, default_t, default_p},
+         {budget_m, budget_t, budget_p}
+       ) do
+    unless Keyword.keyword?(entry) do
+      raise ArgumentError, "each Argon2id :dummy_costs entry must be a keyword list"
+    end
+
+    validated =
+      Keyword.validate!(entry,
+        m_cost: default_m,
+        t_cost: default_t,
+        parallelism: default_p
+      )
+
+    m_cost = dummy_cost_option!(validated, :m_cost, @minimum_dummy_m_cost, budget_m)
+    t_cost = dummy_cost_option!(validated, :t_cost, @minimum_dummy_t_cost, budget_t)
+
+    parallelism =
+      dummy_cost_option!(validated, :parallelism, @minimum_dummy_parallelism, budget_p)
+
+    if 1 <<< m_cost < @min_blocks_per_lane * parallelism do
+      raise ArgumentError,
+            "Argon2id :dummy_costs memory (2^m_cost KiB) must be at least " <>
+              "#{@min_blocks_per_lane} * parallelism"
+    end
+
+    build_profile(m_cost, t_cost, parallelism)
+  end
+
+  defp dummy_cost_option!(options, name, minimum, maximum) do
+    value = Keyword.fetch!(options, name)
+
+    if is_integer(value) and value >= minimum and value <= maximum do
+      value
+    else
+      raise ArgumentError,
+            "Argon2id :dummy_costs #{name} must be an integer between #{minimum} " <>
+              "and the verification budget #{name} (#{maximum})"
+    end
   end
 
   defp integer_option!(options, name, minimum, maximum) do

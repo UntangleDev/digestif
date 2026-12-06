@@ -12,10 +12,12 @@ defmodule Digestif.PBKDF2 do
   Hashes are always minted explicitly as HMAC-SHA-256 with a 16-byte salt
   and a 32-byte derived key. `:iterations` (default 600,000) is the round
   count for new hashes and dummy work; the validator rejects fewer than
-  600,000, the OWASP minimum for PBKDF2-HMAC-SHA-256. Do not tune below
-  the floor for tests; use a deliberately cheap custom test hasher instead.
-  Benchmark login latency on production hardware before raising
-  `:iterations`.
+  600,000, the OWASP minimum for PBKDF2-HMAC-SHA-256. When `verify/3` fails
+  against a valid hash with fewer than `:iterations` rounds, it derives the
+  remaining `(:iterations - rounds)` dummy rounds so failed logins perform
+  `:iterations` total rounds. Do not tune below the floor for tests; use a
+  deliberately cheap custom test hasher instead. Benchmark login latency on
+  production hardware before raising `:iterations`.
 
   Stored hashes are held to a verification budget: `:max_iterations`
   defaults to the configured `:iterations` and may not fall below it
@@ -26,6 +28,12 @@ defmodule Digestif.PBKDF2 do
 
       {Digestif.PBKDF2,
        iterations: 600_000, max_iterations: 1_000_000}
+
+  Failed verifications of hashes above `:iterations` (up to `:max_iterations`)
+  execute their stored round count without down-padding. When this adapter is
+  listed under `:legacy_hashers` (where `hash/2` is never called), set
+  `:iterations` equal to `:max_iterations` to align the full legacy round
+  range.
 
   ## Trust boundary
 
@@ -154,15 +162,31 @@ defmodule Digestif.PBKDF2 do
     case decode_hash(encoded_hash) do
       {:ok, salt, expected_digest} ->
         actual_digest = derive(password, salt, iterations)
-        :crypto.hash_equals(actual_digest, expected_digest)
+
+        if :crypto.hash_equals(actual_digest, expected_digest) do
+          true
+        else
+          pad_failed_verify(password, iterations, normalized.iterations)
+          false
+        end
 
       :error ->
         dummy_verify(password, normalized)
     end
   end
 
+  defp pad_failed_verify(password, iterations, target) when iterations < target do
+    dummy_derive(password, target - iterations)
+  end
+
+  defp pad_failed_verify(_password, _iterations, _target), do: :ok
+
   defp dummy_verify(password, normalized) do
-    actual_digest = derive(password, @dummy_salt, normalized.iterations)
+    dummy_derive(password, normalized.iterations)
+  end
+
+  defp dummy_derive(password, iterations) do
+    actual_digest = derive(password, @dummy_salt, iterations)
 
     # A dummy credential never authenticates, including in the vanishingly
     # unlikely event that its derived value equals the fixed comparison value.

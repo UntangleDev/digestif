@@ -18,10 +18,45 @@ defmodule Digestif.Hasher do
 
   ## Timing during legacy migration
 
-  Dummy work runs at the configured cost, so latency matches only for stored
-  hashes of that same algorithm and cost. Accounts on a legacy algorithm or a
-  pre-upgrade work factor remain distinguishable by timing until they log in
-  and rehash.
+  On failed verification (`verify_with_hashers/4` returning `:error`), the
+  dispatcher runs `no_user_verify/2` sequentially for every *other* hasher in
+  `[primary | legacy_hashers]`. Pair this with `no_user_verify/3` passing the
+  exact same `legacy_hashers` list when an account lookup returns no stored
+  hash (calling `no_user_verify/2` only runs the primary hasher's dummy work).
+  Successful verifications return immediately without running extra dummy
+  hashers, and `needs_rehash?/3` still flags legacy hashes for migration.
+
+  Each bundled adapter also bounds and aligns within-algorithm work factors:
+
+    * `Digestif.PBKDF2` derives the remaining `(:iterations - rounds)` dummy
+      rounds on failed verification of weaker hashes.
+    * `Digestif.Bcrypt` runs dummy Blowfish work at `cost..(:log_rounds - 1)`
+      on failed verification of weaker hashes so total rounds match
+      `2^:log_rounds`.
+    * `Digestif.Argon2id` accepts `:dummy_costs` to execute an identical
+      multiset of power-of-two cost profiles on both failure paths, and runs
+      all configured dummy profiles on undeclared weaker hashes (or undeclared
+      hashes with higher `:parallelism`) so they do not fast-fail.
+
+  ### Guarantees and limits
+
+  This aligns **cryptographic work**, bounded by the configured verification
+  policy; it does not guarantee constant wall-clock response times. OS
+  scheduling, BEAM dirty-CPU scheduler queuing, memory/cache effects, per-call
+  setup overhead, database lookup differences, and network jitter remain
+  outside Digestif's control. Stronger in-budget hashes above `:iterations`
+  (PBKDF2), above `:log_rounds` (Bcrypt), or outside `:dummy_costs` (Argon2id)
+  still execute more work than the primary dummy cost, and undeclared weaker
+  Argon2id hashes (including non-power-of-two memory settings) execute their
+  stored work *plus* the configured dummy profile(s). Custom hashers are
+  responsible for aligning their own internal work-factor variance.
+
+  Host applications must also return identical errors on unknown-user and
+  wrong-password failures, avoid extra pre-response side effects on only one
+  failure path, rate-limit login attempts for the combined failed-login CPU
+  cost (dummy hashers run sequentially, so Argon2id peak native memory stays
+  bounded by the largest single profile rather than the sum), and remove
+  `:legacy_hashers` and `:dummy_costs` entries once migration completes.
   """
 
   alias Digestif.Telemetry
@@ -133,8 +168,13 @@ defmodule Digestif.Hasher do
 
   Only the primary hasher and explicitly listed legacy hashers are eligible.
   Unknown or malformed algorithm identifiers fall back to the primary
-  hasher, which must fail closed for foreign encodings. A hasher that violates
-  the boolean return contract raises rather than authenticating a truthy value.
+  hasher, which must fail closed for foreign encodings. On failure, runs
+  `c:no_user_verify/2` sequentially for every other hasher in
+  `[primary | legacy_hashers]` so wrong-password failures perform the same
+  cross-algorithm work as `no_user_verify/3`; successful verifications return
+  immediately without extra dummy work. A hasher that violates the boolean
+  return contract (or returns a non-`false` value from `c:no_user_verify/2`)
+  raises rather than authenticating a truthy value.
   """
   @spec verify_with_hashers(String.t(), String.t(), t(), [t()]) :: {:ok, t()} | :error
   def verify_with_hashers(value, encoded_hash, primary, legacy_hashers)
@@ -142,9 +182,10 @@ defmodule Digestif.Hasher do
     validate_set!(primary, legacy_hashers)
     {module, options} = selected = selected_hasher(encoded_hash, primary, legacy_hashers)
     legacy? = selected != primary
+    other_hashers = Enum.reject([primary | legacy_hashers], &(&1 == selected))
 
     Telemetry.span_verify(module, legacy?, fn ->
-      run_verify!(module, value, encoded_hash, options)
+      run_verify!(module, value, encoded_hash, options, other_hashers)
     end)
   end
 
@@ -154,21 +195,23 @@ defmodule Digestif.Hasher do
     raise ArgumentError, "value and encoded_hash must be binaries"
   end
 
-  defp run_verify!(module, value, _encoded_hash, options)
+  defp run_verify!(module, value, _encoded_hash, options, other_hashers)
        when byte_size(value) > @max_password_bytes do
-    # Run the selected hasher's dummy work directly inside this :verify span
-    # rather than calling no_user_verify/2, so metrics record one :verify
-    # operation with outcome: :error instead of nested spans.
+    # Run dummy work directly inside this :verify span rather than calling
+    # no_user_verify/3, so metrics record one :verify operation with
+    # outcome: :error instead of nested spans.
     run_no_user_verify!(module, "", options)
+    run_no_user_verifies!("", other_hashers)
     :error
   end
 
-  defp run_verify!(module, value, encoded_hash, options) do
+  defp run_verify!(module, value, encoded_hash, options, other_hashers) do
     case module.verify(value, encoded_hash, options) do
       true ->
         {:ok, {module, options}}
 
       false ->
+        run_no_user_verifies!(value, other_hashers)
         :error
 
       _invalid ->
@@ -178,25 +221,40 @@ defmodule Digestif.Hasher do
   end
 
   @doc """
-  Runs the primary hasher's dummy verification work and returns `false`.
+  Runs dummy verification work sequentially for `primary` and any
+  `legacy_hashers`, then returns `false`.
 
   Use this when an account lookup finds no stored hash (e.g., an unknown user
   or an account without a password) so missing-account and wrong-password
-  responses perform comparable work. A hasher that returns anything other than
+  responses perform comparable work. During a migration, pass the same
+  `legacy_hashers` list given to `verify_with_hashers/4` so unknown-user work
+  matches failed verification work. A hasher that returns anything other than
   literal `false` raises rather than authenticating the caller.
   """
-  @spec no_user_verify(String.t(), t()) :: false
-  def no_user_verify(value, {module, options} = primary) when is_binary(value) do
-    validate!(primary)
+  @spec no_user_verify(String.t(), t(), [t()]) :: false
+  def no_user_verify(value, primary, legacy_hashers \\ [])
+
+  def no_user_verify(value, {module, _options} = primary, legacy_hashers)
+      when is_binary(value) and is_list(legacy_hashers) do
+    validate_set!(primary, legacy_hashers)
     bounded = if byte_size(value) > @max_password_bytes, do: "", else: value
 
     Telemetry.span_no_user_verify(module, fn ->
-      run_no_user_verify!(module, bounded, options)
+      run_no_user_verifies!(bounded, [primary | legacy_hashers])
+      false
     end)
   end
 
-  def no_user_verify(_value, _primary) do
-    raise ArgumentError, "value must be a binary and primary must be a {module, options} tuple"
+  def no_user_verify(_value, _primary, _legacy_hashers) do
+    raise ArgumentError,
+          "value must be a binary, primary must be a {module, options} tuple, " <>
+            "and legacy_hashers must be a list of {module, options} tuples"
+  end
+
+  defp run_no_user_verifies!(value, hashers) do
+    Enum.each(hashers, fn {module, options} ->
+      run_no_user_verify!(module, value, options)
+    end)
   end
 
   defp run_no_user_verify!(module, value, options) do

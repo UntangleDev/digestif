@@ -13,13 +13,19 @@ defmodule Digestif.Bcrypt do
   remains available for environments that specifically require it.
 
   `:log_rounds` (default `12`, floor `10`) is the cost used for new hashes
-  and dummy work. `:max_cost` defaults to the configured `:log_rounds`
-  (ceiling `31`) and bounds the cost accepted from stored hashes before the
-  backend is invoked, so a stored hash cannot request more work than a login
-  this configuration already pays for; raise it explicitly only if a legacy
-  database legitimately holds stronger hashes. `:log_rounds` must not exceed
-  `:max_cost` — such a configuration would mint hashes its own verifier
-  rejects.
+  and dummy work. When `verify/3` fails against a valid hash whose cost is
+  below `:log_rounds`, it adds dummy Blowfish work at `cost..(:log_rounds - 1)`
+  so total rounds equal `2^:log_rounds`. `:max_cost` defaults to the
+  configured `:log_rounds` (ceiling `31`) and bounds the cost accepted from
+  stored hashes before the backend is invoked, so a stored hash cannot request
+  more work than a login this configuration already pays for; raise it
+  explicitly only if a legacy database legitimately holds stronger hashes.
+  Failed verifications of hashes stronger than `:log_rounds` (up to
+  `:max_cost`) execute their stored cost without down-padding; when this
+  adapter is listed under `:legacy_hashers` (where `hash/2` is never called),
+  set `:log_rounds` equal to `:max_cost` to align the full legacy cost range.
+  `:log_rounds` must not exceed `:max_cost` — such a configuration would mint
+  hashes its own verifier rejects.
 
   ## Trust boundary
 
@@ -127,7 +133,7 @@ defmodule Digestif.Bcrypt do
 
         {:ok, %{cost: cost} = parsed} when cost <= normalized.max_cost ->
           bounded_password = bound_verify_password(password, parsed.prefix)
-          verify_parsed(backend, bounded_password, parsed.backend_hash, normalized)
+          verify_parsed(backend, bounded_password, parsed.backend_hash, cost, normalized)
 
         _malformed_or_out_of_bounds ->
           dummy_verify(backend, normalized)
@@ -190,11 +196,40 @@ defmodule Digestif.Bcrypt do
     :ok
   end
 
-  defp verify_parsed(backend, password, backend_hash, normalized) do
-    backend.verify_pass(password, backend_hash)
-  rescue
-    ArgumentError -> dummy_verify(backend, normalized)
+  defp verify_parsed(backend, password, backend_hash, cost, normalized) do
+    case call_verify_pass(backend, password, backend_hash) do
+      {:ok, true} ->
+        true
+
+      {:ok, false} ->
+        pad_failed_verify(backend, cost, normalized.log_rounds)
+        false
+
+      {:ok, other} ->
+        other
+
+      :error ->
+        dummy_verify(backend, normalized)
+    end
   end
+
+  defp call_verify_pass(backend, password, backend_hash) do
+    {:ok, backend.verify_pass(password, backend_hash)}
+  rescue
+    ArgumentError -> :error
+  end
+
+  # Each bcrypt cost step doubles Blowfish rounds, so running dummy work at
+  # cost..(target - 1) adds (2^target - 2^cost) rounds and brings a failed
+  # verification of a weaker hash up to 2^target rounds. Per-call setup
+  # overhead remains, so timing is comparable rather than cycle-exact.
+  defp pad_failed_verify(backend, cost, target) when cost < target do
+    Enum.each(cost..(target - 1)//1, fn round ->
+      backend.no_user_verify(log_rounds: round)
+    end)
+  end
+
+  defp pad_failed_verify(_backend, _cost, _target), do: :ok
 
   defp dummy_verify(backend, normalized) do
     backend.no_user_verify(log_rounds: normalized.log_rounds)

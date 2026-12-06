@@ -4,9 +4,13 @@
 
 ### Added
 
-- Exposed `Digestif.no_user_verify/1` and `Digestif.Hasher.no_user_verify/2`
-  for unknown-user timing defence, enforcing a literal `false` return
-  contract.
+- Exposed `Digestif.no_user_verify/1` and `Digestif.Hasher.no_user_verify/3`
+  (with optional `legacy_hashers`, defaulting to `[]`) for unknown-user timing
+  defence, enforcing a literal `false` return contract.
+- Added optional `:dummy_costs` option on `Digestif.Argon2id` (validated within
+  `:verification_budget` and distinct from the configured cost) to execute an
+  identical multiset of power-of-two Argon2id cost profiles on unknown-user and
+  wrong-password failures during cost migrations.
 - Exposed `Digestif.password_byte_limit/0` returning the effective maximum
   password byte length accepted by the configured primary hasher.
 - Added `Digestif.validate_config/0` returning `:ok | {:error, %ArgumentError{}}`
@@ -18,6 +22,13 @@
 
 ### Changed
 
+- Aligned failed-login verification work during migrations: on failure,
+  `Digestif.verify?/2` and `Digestif.Hasher.verify_with_hashers/4` now run
+  `no_user_verify/2` sequentially for all other configured hashers, matching
+  `Digestif.no_user_verify/1` and `Digestif.Hasher.no_user_verify/3`;
+  `Digestif.PBKDF2` and `Digestif.Bcrypt` pad failed verifications of weaker
+  stored hashes up to `:iterations` / `2^:log_rounds` rounds; and
+  `Digestif.Argon2id` executes unmatched configured dummy profiles on failure.
 - **Breaking:** Enforced a defensive 4,096-byte password ceiling across
   `Digestif.hash/1`, `Digestif.Hasher`, and bundled adapters (`hash` raises
   `ArgumentError` above `Digestif.password_byte_limit/0`; verification fails

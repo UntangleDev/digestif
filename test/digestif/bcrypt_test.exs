@@ -274,9 +274,70 @@ defmodule Digestif.BcryptTest do
 
   test "verify/3 falls back to dummy work on backend ArgumentError" do
     opts = [log_rounds: 10, backend: BrokenBcryptBackend]
-    valid_shape = "$2b$10$" <> String.duplicate(".", 53)
+    valid_shape = "$2b$08$" <> String.duplicate(".", 53)
 
     refute BcryptHasher.verify(@password, valid_shape, opts)
     assert_received :broken_bcrypt_dummy
+    refute_received :broken_bcrypt_dummy
+  end
+
+  defmodule CostTrackingBcryptBackend do
+    def hash_pwd_salt(_password, _options), do: raise("unused")
+
+    def verify_pass(password, encoded_hash) do
+      [_, _, cost, _] = String.split(encoded_hash, "$")
+      send(self(), {:bcrypt_work, :verify, String.to_integer(cost)})
+
+      case Process.get(:cost_tracking_bcrypt_result) do
+        nil -> password == "match"
+        result -> result
+      end
+    end
+
+    def no_user_verify(log_rounds: rounds) do
+      send(self(), {:bcrypt_work, :dummy, rounds})
+      false
+    end
+  end
+
+  test "verify/3 pads failed verifications of weaker hashes to 2^:log_rounds rounds" do
+    opts = [log_rounds: 10, max_cost: 11, backend: CostTrackingBcryptBackend]
+    body = String.duplicate(".", 53)
+
+    total_rounds = fn ->
+      Stream.repeatedly(fn ->
+        receive do
+          {:bcrypt_work, _kind, cost} -> Bitwise.bsl(1, cost)
+        after
+          0 -> :done
+        end
+      end)
+      |> Enum.take_while(&(&1 != :done))
+      |> Enum.sum()
+    end
+
+    refute BcryptHasher.no_user_verify("wrong", opts)
+    assert total_rounds.() == Bitwise.bsl(1, 10)
+
+    for hash <- ["$2b$04$" <> body, "$2a$08$" <> body, "$2y$09$" <> body, "$2b$10$" <> body] do
+      refute BcryptHasher.verify("wrong", hash, opts)
+      assert total_rounds.() == Bitwise.bsl(1, 10)
+    end
+
+    # Successful verification of a weaker hash skips padding.
+    assert BcryptHasher.verify("match", "$2b$08$" <> body, opts)
+    assert_received {:bcrypt_work, :verify, 8}
+    refute_received {:bcrypt_work, :dummy, _}
+
+    # Stronger in-budget hash performs its stored cost without extra dummy work.
+    refute BcryptHasher.verify("wrong", "$2b$11$" <> body, opts)
+    assert_received {:bcrypt_work, :verify, 11}
+    refute_received {:bcrypt_work, :dummy, _}
+
+    # Non-boolean backend results pass through so Hasher can enforce its contract.
+    Process.put(:cost_tracking_bcrypt_result, :unexpected)
+    assert BcryptHasher.verify("wrong", "$2b$08$" <> body, opts) == :unexpected
+    assert_received {:bcrypt_work, :verify, 8}
+    refute_received {:bcrypt_work, :dummy, _}
   end
 end

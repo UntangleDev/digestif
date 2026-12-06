@@ -69,10 +69,55 @@ config :digestif,
 After a successful `verify?/2`, `needs_rehash?/1` returns `true` for a legacy
 hash. Create and persist a new hash with the primary hasher.
 
+### Failed-login timing during migration
+
+On a failed `verify?/2` (wrong password, malformed/over-budget hash, or
+oversized password), Digestif runs `no_user_verify/2` sequentially for every
+other configured hasher (`:hasher` and `:legacy_hashers`), and
+`Digestif.no_user_verify/1` runs dummy work across the entire configured set.
+Successful verifications return immediately without running extra dummy hashers
+and still report `needs_rehash?/1` for legacy hashes.
+
+Within a single algorithm:
+
+- `Digestif.PBKDF2` derives the remaining `(:iterations - rounds)` dummy rounds
+  when verification fails on a hash below `:iterations`.
+- `Digestif.Bcrypt` runs dummy Blowfish work at `cost..(:log_rounds - 1)` when
+  verification fails on a hash below `:log_rounds`, bringing total rounds to
+  `2^:log_rounds`.
+- `Digestif.Argon2id` accepts `:dummy_costs` (power-of-two profiles bounded by
+  `:verification_budget`) so failed logins and `no_user_verify` execute the same
+  multiset of Argon2id cost profiles during a cost migration:
+
+```elixir
+config :digestif,
+  hasher: {Digestif.Argon2id, m_cost: 16, t_cost: 3, dummy_costs: [[m_cost: 15, t_cost: 2]]}
+```
+
+When using `Digestif.PBKDF2` or `Digestif.Bcrypt` under `:legacy_hashers`
+(where `hash/2` is never called), set `:iterations` or `:log_rounds` equal to
+`:max_iterations` or `:max_cost` to align stronger legacy hashes up to the
+budget ceiling.
+
+**Guarantees and caller responsibilities:** this aligns bounded cryptographic
+work, not exact wall-clock latency — OS scheduling, dirty-CPU queuing,
+memory/cache behaviour, per-call setup overhead, database lookups, and network
+jitter remain outside Digestif's control. Stronger in-budget hashes above
+`:iterations` (PBKDF2), `:log_rounds` (Bcrypt), or outside `:dummy_costs`
+(Argon2id) still perform more work than the primary dummy cost, and undeclared
+weaker Argon2id hashes (including non-power-of-two memory settings) execute
+their stored work plus the configured dummy profile(s). Callers must still call
+`Digestif.no_user_verify/1` (or `Digestif.Hasher.no_user_verify/3` with the same
+`legacy_hashers` list) for unknown and passwordless accounts, return identical
+errors without extra single-branch side effects, rate-limit login attempts for
+the combined failed-login CPU occupancy (dummy work runs sequentially, so peak
+Argon2id native memory stays bounded by the largest single profile), and remove
+`:legacy_hashers` and `:dummy_costs` entries once migration completes. See
+`Digestif.Hasher` for full details.
+
 Call `:ok = Digestif.validate_config()` in your application's
 `Application.start/2` so configuration mistakes fail at boot rather than at
-the first login. See `Digestif.Hasher` for timing considerations while
-migrating legacy algorithms or older work factors.
+the first login.
 
 ## Algorithms
 
@@ -132,6 +177,11 @@ case Digestif.Hasher.verify_with_hashers(password, stored_hash, primary, legacy)
   :error ->
     false
 end
+
+# When no user or stored hash exists, pass the same `legacy` list so
+# unknown-user dummy work matches failed-login verification work:
+Digestif.Hasher.no_user_verify(password, primary, legacy)
+#=> false
 ```
 
 ## Telemetry

@@ -1,5 +1,5 @@
 defmodule Digestif.PBKDF2Test do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
   alias Digestif.PBKDF2
 
@@ -242,6 +242,95 @@ defmodule Digestif.PBKDF2Test do
 
     assert_raise ArgumentError, ~r/#{max_bytes} bytes/, fn ->
       PBKDF2.hash(over_limit, [])
+    end
+  end
+
+  test "verify/3 pads failed verifications of weaker hashes up to :iterations" do
+    encode = fn binary ->
+      binary
+      |> Base.encode64(padding: false)
+      |> String.replace("+", ".")
+    end
+
+    salt = :crypto.strong_rand_bytes(16)
+    weak_digest = :crypto.pbkdf2_hmac(:sha256, @password, salt, 100_000, 32)
+    weak_hash = "$pbkdf2-sha256$100000$#{encode.(salt)}$#{encode.(weak_digest)}"
+    {:ok, standard_hash} = PBKDF2.hash(@password, iterations: 600_000)
+    {:ok, stronger_hash} = PBKDF2.hash(@password, iterations: 700_000)
+
+    trace_iterations = fn fun ->
+      parent = self()
+      ref = make_ref()
+
+      worker =
+        spawn_link(fn ->
+          receive do
+            {^ref, :go} ->
+              send(parent, {ref, :result, fun.()})
+
+              receive do
+                {^ref, :stop} -> :ok
+              end
+          end
+        end)
+
+      :erlang.trace(worker, true, [:call, {:tracer, parent}])
+      :erlang.trace_pattern({:crypto, :pbkdf2_hmac, 5}, true, [:local])
+
+      try do
+        send(worker, {ref, :go})
+
+        result =
+          receive do
+            {^ref, :result, value} -> value
+          end
+
+        delivery = :erlang.trace_delivered(worker)
+
+        receive do
+          {:trace_delivered, ^worker, ^delivery} -> :ok
+        end
+
+        {result, drain_pbkdf2_iterations([])}
+      after
+        :erlang.trace_pattern({:crypto, :pbkdf2_hmac, 5}, false, [:local])
+        if Process.alive?(worker), do: :erlang.trace(worker, false, [:call])
+        send(worker, {ref, :stop})
+      end
+    end
+
+    assert {false, [600_000]} = trace_iterations.(fn -> PBKDF2.no_user_verify("wrong", []) end)
+
+    assert {false, [600_000]} =
+             trace_iterations.(fn -> PBKDF2.verify("wrong", standard_hash, []) end)
+
+    assert {false, [100_000, 500_000]} =
+             trace_iterations.(fn -> PBKDF2.verify("wrong", weak_hash, []) end)
+
+    assert {false, [600_000, 100_000]} =
+             trace_iterations.(fn ->
+               PBKDF2.verify("wrong", standard_hash, iterations: 700_000)
+             end)
+
+    # Successful verification returns immediately without dummy padding and flags migration.
+    assert {true, [100_000]} =
+             trace_iterations.(fn -> PBKDF2.verify(@password, weak_hash, []) end)
+
+    assert PBKDF2.needs_rehash?(weak_hash, [])
+
+    # Stronger in-budget hashes execute their stored round count without extra dummy work.
+    assert {false, [700_000]} =
+             trace_iterations.(fn ->
+               PBKDF2.verify("wrong", stronger_hash, max_iterations: 700_000)
+             end)
+  end
+
+  defp drain_pbkdf2_iterations(acc) do
+    receive do
+      {:trace, _pid, :call, {:crypto, :pbkdf2_hmac, [:sha256, _pw, _salt, rounds, 32]}} ->
+        drain_pbkdf2_iterations([rounds | acc])
+    after
+      0 -> Enum.reverse(acc)
     end
   end
 end

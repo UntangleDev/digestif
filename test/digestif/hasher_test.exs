@@ -198,6 +198,87 @@ defmodule Digestif.HasherTest do
     end
   end
 
+  defmodule RecordingAlphaHasher do
+    @behaviour Digestif.Hasher
+
+    @impl true
+    def algorithm, do: "alpha"
+
+    @impl true
+    def hash(value, _options), do: {:ok, "$alpha$" <> value}
+
+    @impl true
+    def verify(value, "$alpha$" <> stored, _options) do
+      send(self(), {:work, :alpha, :verify, value})
+      value == stored
+    end
+
+    def verify(value, _other, _options) do
+      send(self(), {:work, :alpha, :dummy_via_verify, value})
+      false
+    end
+
+    @impl true
+    def no_user_verify(value, _options) do
+      send(self(), {:work, :alpha, :no_user, value})
+      false
+    end
+  end
+
+  defmodule RecordingBetaHasher do
+    @behaviour Digestif.Hasher
+
+    @impl true
+    def algorithm, do: "beta"
+
+    @impl true
+    def hash(value, _options), do: {:ok, "$beta$" <> value}
+
+    @impl true
+    def verify(value, "$beta$" <> stored, _options) do
+      send(self(), {:work, :beta, :verify, value})
+      value == stored
+    end
+
+    def verify(value, _other, _options) do
+      send(self(), {:work, :beta, :dummy_via_verify, value})
+      false
+    end
+
+    @impl true
+    def no_user_verify(value, _options) do
+      send(self(), {:work, :beta, :no_user, value})
+      false
+    end
+  end
+
+  defmodule RecordingGammaHasher do
+    @behaviour Digestif.Hasher
+
+    @impl true
+    def algorithm, do: "gamma"
+
+    @impl true
+    def hash(value, _options), do: {:ok, "$gamma$" <> value}
+
+    @impl true
+    def verify(value, "$gamma$" <> stored, _options) do
+      send(self(), {:work, :gamma, :verify, value})
+      value == stored
+    end
+
+    def verify(value, _other, _options) do
+      send(self(), {:work, :gamma, :dummy_via_verify, value})
+      false
+    end
+
+    @impl true
+    def no_user_verify(value, options) do
+      send(self(), {:work, :gamma, :no_user, value})
+      Keyword.get(options, :no_user_result, false)
+    end
+  end
+
   describe "validate!/1" do
     test "rejects malformed tuples, non-keyword options, unloaded modules, and missing callbacks" do
       assert_raise ArgumentError, ~r/\{module, options\} tuple/, fn ->
@@ -308,8 +389,9 @@ defmodule Digestif.HasherTest do
       assert false == Hasher.no_user_verify(oversized, {LargeLimitHasher, []})
       assert_received {:large_limit_no_user, 0}
 
-      # Oversized passwords against a legacy hash must execute the selected
-      # legacy hasher's dummy work, not the primary hasher's.
+      # Oversized passwords against a legacy hash must execute bounded dummy work
+      # across both the selected legacy hasher and the primary hasher, matching
+      # no_user_verify/3 with the same legacy list.
       assert :error =
                Hasher.verify_with_hashers(
                  oversized,
@@ -319,7 +401,79 @@ defmodule Digestif.HasherTest do
                )
 
       assert_received {:tracking_legacy_no_user, 0}
-      refute_received {:large_limit_no_user, _}
+      assert_received {:large_limit_no_user, 0}
+
+      assert false ==
+               Hasher.no_user_verify(
+                 oversized,
+                 {LargeLimitHasher, []},
+                 [{TrackingLegacyHasher, []}]
+               )
+
+      assert_received {:large_limit_no_user, 0}
+      assert_received {:tracking_legacy_no_user, 0}
+    end
+  end
+
+  describe "migration failure-work alignment" do
+    test "unknown-user and wrong-password failures run every configured hasher once" do
+      primary = {RecordingAlphaHasher, []}
+      legacy = [{RecordingBetaHasher, []}, {RecordingGammaHasher, []}]
+      expected_hashers = [:alpha, :beta, :gamma]
+
+      drain_work = fn ->
+        Stream.repeatedly(fn ->
+          receive do
+            {:work, name, kind, value} -> {name, kind, value}
+          after
+            0 -> :done
+          end
+        end)
+        |> Enum.take_while(&(&1 != :done))
+      end
+
+      assert false == Hasher.no_user_verify("wrong", primary, legacy)
+      no_user = drain_work.()
+
+      assert no_user == [
+               {:alpha, :no_user, "wrong"},
+               {:beta, :no_user, "wrong"},
+               {:gamma, :no_user, "wrong"}
+             ]
+
+      for {stored, expected_selected, expected_kind} <- [
+            {"$alpha$secret", :alpha, :verify},
+            {"$beta$secret", :beta, :verify},
+            {"$gamma$secret", :gamma, :verify},
+            {"$foreign$secret", :alpha, :dummy_via_verify}
+          ] do
+        assert :error = Hasher.verify_with_hashers("wrong", stored, primary, legacy)
+        work = drain_work.()
+        assert Enum.sort(Enum.map(work, &elem(&1, 0))) == expected_hashers
+        assert {expected_selected, expected_kind, "wrong"} in work
+        assert Enum.count(work, &match?({_, :no_user, "wrong"}, &1)) == 2
+      end
+
+      # Successful legacy verification returns immediately without dummy padding
+      # and still marks the hash for migration.
+      assert {:ok, {RecordingBetaHasher, []}} =
+               Hasher.verify_with_hashers("secret", "$beta$secret", primary, legacy)
+
+      assert drain_work.() == [{:beta, :verify, "secret"}]
+      assert Hasher.needs_rehash?("$beta$secret", {RecordingBetaHasher, []}, primary)
+    end
+
+    test "non-false legacy no_user_verify/2 results raise on both failure paths" do
+      primary = {RecordingAlphaHasher, []}
+      broken_legacy = [{RecordingGammaHasher, [no_user_result: true]}]
+
+      assert_raise RuntimeError, ~r/non-false result from no_user_verify\/2/, fn ->
+        Hasher.no_user_verify("wrong", primary, broken_legacy)
+      end
+
+      assert_raise RuntimeError, ~r/non-false result from no_user_verify\/2/, fn ->
+        Hasher.verify_with_hashers("wrong", "$alpha$secret", primary, broken_legacy)
+      end
     end
   end
 end

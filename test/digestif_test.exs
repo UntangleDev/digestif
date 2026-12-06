@@ -74,6 +74,60 @@ defmodule DigestifTest do
     def no_user_verify(_value, _options), do: false
   end
 
+  defmodule RecordingLegacyHasher do
+    @behaviour Digestif.Hasher
+
+    @impl true
+    def algorithm, do: "recording-legacy"
+
+    @impl true
+    def hash(value, _options), do: {:ok, "$recording-legacy$" <> value}
+
+    @impl true
+    def verify(value, "$recording-legacy$" <> stored, _options) do
+      send(self(), {:facade_work, :legacy, :verify})
+      value == stored
+    end
+
+    def verify(_value, _other, _options) do
+      send(self(), {:facade_work, :legacy, :dummy})
+      false
+    end
+
+    @impl true
+    def no_user_verify(_value, _options) do
+      send(self(), {:facade_work, :legacy, :no_user})
+      false
+    end
+  end
+
+  defmodule RecordingPrimaryHasher do
+    @behaviour Digestif.Hasher
+
+    @impl true
+    def algorithm, do: "recording-primary"
+
+    @impl true
+    def hash(value, _options), do: {:ok, "$recording-primary$" <> value}
+
+    @impl true
+    def verify(value, "$recording-primary$" <> stored, _options) do
+      send(self(), {:facade_work, :primary, :verify})
+      value == stored
+    end
+
+    def verify(_value, _other, _options) do
+      send(self(), {:facade_work, :primary, :dummy})
+      false
+    end
+
+    @impl true
+    def no_user_verify(_value, _options) do
+      send(self(), {:facade_work, :primary, :no_user})
+      false
+    end
+  end
+
   setup do
     original_hasher = Application.get_env(:digestif, :hasher)
     original_legacy = Application.get_env(:digestif, :legacy_hashers)
@@ -169,6 +223,8 @@ defmodule DigestifTest do
       fn -> Digestif.verify?(secret, nil) end,
       fn -> Digestif.verify?(secret, 123) end,
       fn -> Hasher.verify_with_hashers(secret, nil, {TestHasher, []}, []) end,
+      fn -> Hasher.no_user_verify(secret, :invalid) end,
+      fn -> Hasher.no_user_verify(secret, {TestHasher, []}, :invalid) end,
       fn -> Digestif.Argon2id.hash(secret, :invalid) end,
       fn -> Digestif.Argon2id.verify(secret, nil, []) end,
       fn -> Digestif.Argon2id.no_user_verify(secret, :invalid) end,
@@ -275,6 +331,11 @@ defmodule DigestifTest do
     Application.put_env(:digestif, :legacy_hashers, [{PBKDF2, []}])
     assert {:error, %ArgumentError{message: collision_message}} = Digestif.validate_config()
     assert collision_message =~ "must be unique"
+
+    Application.put_env(:digestif, :hasher, {Digestif.Argon2id, [dummy_costs: [[m_cost: 16]]]})
+    Application.delete_env(:digestif, :legacy_hashers)
+    assert {:error, %ArgumentError{message: dummy_message}} = Digestif.validate_config()
+    assert dummy_message =~ "dummy_costs"
   end
 
   test "documented bcrypt rehash flow preserves stronger in-budget legacy-prefix work factors" do
@@ -341,6 +402,38 @@ defmodule DigestifTest do
       assert Digestif.verify?(password, stored)
       assert Digestif.needs_rehash?(stored)
     end
+  end
+
+  test "facade aligns failed-login work across primary and legacy hashers" do
+    Application.put_env(:digestif, :hasher, {RecordingPrimaryHasher, []})
+    Application.put_env(:digestif, :legacy_hashers, [{RecordingLegacyHasher, []}])
+
+    drain = fn ->
+      Stream.repeatedly(fn ->
+        receive do
+          {:facade_work, who, kind} -> {who, kind}
+        after
+          0 -> :done
+        end
+      end)
+      |> Enum.take_while(&(&1 != :done))
+    end
+
+    refute Digestif.no_user_verify("wrong")
+    assert drain.() == [{:primary, :no_user}, {:legacy, :no_user}]
+
+    refute Digestif.verify?("wrong", "$recording-primary$secret")
+    assert drain.() == [{:primary, :verify}, {:legacy, :no_user}]
+
+    refute Digestif.verify?("wrong", "$recording-legacy$secret")
+    assert drain.() == [{:legacy, :verify}, {:primary, :no_user}]
+
+    refute Digestif.verify?("wrong", "$unknown$secret")
+    assert drain.() == [{:primary, :dummy}, {:legacy, :no_user}]
+
+    assert Digestif.verify?("secret", "$recording-legacy$secret")
+    assert drain.() == [{:legacy, :verify}]
+    assert Digestif.needs_rehash?("$recording-legacy$secret")
   end
 
   defp restore_env(key, nil), do: Application.delete_env(:digestif, key)

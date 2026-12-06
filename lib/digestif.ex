@@ -29,6 +29,10 @@ defmodule Digestif do
   `verify?/2` dispatches only to the configured primary hasher and explicit
   legacy hashers. A successful legacy verification is therefore visible to
   `needs_rehash?/1`, allowing the application to replace the stored hash.
+  On failure, `verify?/2` and `no_user_verify/1` execute dummy work across
+  the full configured hasher set (`:hasher` and `:legacy_hashers`), and
+  bundled adapters align weaker stored work factors (see `Digestif.Hasher`
+  and `Digestif.Argon2id` `:dummy_costs` for exact guarantees and limits).
 
   Authentication libraries and applications with several independent
   hashing policies can use the explicit `{module, options}` API in
@@ -46,8 +50,10 @@ defmodule Digestif do
       metadata: `%{algorithm: String.t() | nil, legacy?: boolean(), telemetry_span_context: reference()}`;
       stop metadata adds `outcome: :ok | :error`.
     * `[:digestif, :no_user_verify, :start | :stop | :exception]` — emitted by
-      `Digestif.no_user_verify/1` and `Digestif.Hasher.no_user_verify/2`.
-      Metadata: `%{algorithm: String.t() | nil, telemetry_span_context: reference()}`.
+      `Digestif.no_user_verify/1` and `Digestif.Hasher.no_user_verify/3`.
+      Metadata: `%{algorithm: String.t() | nil, telemetry_span_context: reference()}`
+      (reporting the primary hasher's algorithm; duration covers all configured
+      hashers run sequentially).
 
   `:exception` events include `kind` (`:error | :exit | :throw`), a redacted
   `reason` (exception module name, atom/tuple tag, or `:redacted` — never the
@@ -103,7 +109,10 @@ defmodule Digestif do
   Returns whether a value matches a stored hash.
 
   Only the configured primary and legacy hashers are considered. Foreign,
-  unknown, malformed, and over-budget hashes fail closed as `false`.
+  unknown, malformed, and over-budget hashes fail closed as `false`. On
+  failure, runs dummy verification work for all other configured hashers so
+  wrong-password failures match `no_user_verify/1`; successful matches return
+  `true` immediately.
   """
   @spec verify?(String.t(), String.t()) :: boolean()
   def verify?(value, encoded_hash) when is_binary(value) and is_binary(encoded_hash) do
@@ -120,14 +129,16 @@ defmodule Digestif do
   end
 
   @doc """
-  Performs the configured primary hasher's dummy verification work and returns `false`.
+  Performs dummy verification work across the configured primary and legacy
+  hashers and returns `false`.
 
   Call this when an account lookup finds no user or no stored password hash
-  so missing-account and wrong-password paths take comparable time.
+  so missing-account and wrong-password paths perform comparable work,
+  including while `:legacy_hashers` remain active.
   """
   @spec no_user_verify(String.t()) :: false
   def no_user_verify(value) when is_binary(value) do
-    Hasher.no_user_verify(value, primary_hasher())
+    Hasher.no_user_verify(value, primary_hasher(), legacy_hashers())
   end
 
   def no_user_verify(_value) do

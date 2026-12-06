@@ -230,7 +230,26 @@ defmodule Digestif.Argon2idTest do
           {[m_cost: 16, verification_budget: [m_cost: 15]], ~r/verification_budget m_cost/},
           {[verification_budget: [m_cost: 22]], ~r/verification_budget m_cost/},
           {[verification_budget: [t_cost: 17]], ~r/verification_budget t_cost/},
-          {[verification_budget: [parallelism: 9]], ~r/verification_budget parallelism/}
+          {[verification_budget: [parallelism: 9]], ~r/verification_budget parallelism/},
+          # :dummy_costs must be distinct keyword lists bounded by :verification_budget
+          # and libargon2's minimum parameter floors.
+          {[dummy_costs: :invalid], ~r/:dummy_costs must be a list/},
+          {[dummy_costs: [:invalid]], ~r/each Argon2id :dummy_costs entry/},
+          {[dummy_costs: [[:not_kw]]], ~r/each Argon2id :dummy_costs entry/},
+          {[dummy_costs: [[unknown: 1]]], ~r/unknown keys \[:unknown\]/},
+          {[dummy_costs: [[]]], ~r/distinct and differ from the configured cost/},
+          {[dummy_costs: [[m_cost: 15, t_cost: 2, parallelism: 1]]], ~r/distinct and differ/},
+          {[m_cost: 16, dummy_costs: [[m_cost: 15], [m_cost: 15, t_cost: 2]]],
+           ~r/distinct and differ/},
+          {[dummy_costs: [[m_cost: 2]]], ~r/:dummy_costs m_cost/},
+          {[dummy_costs: [[m_cost: 16]]], ~r/:dummy_costs m_cost/},
+          {[dummy_costs: [[m_cost: "15"]]], ~r/:dummy_costs m_cost/},
+          {[dummy_costs: [[t_cost: 0]]], ~r/:dummy_costs t_cost/},
+          {[dummy_costs: [[t_cost: 3]]], ~r/:dummy_costs t_cost/},
+          {[dummy_costs: [[parallelism: 0]]], ~r/:dummy_costs parallelism/},
+          {[dummy_costs: [[parallelism: 2]]], ~r/:dummy_costs parallelism/},
+          {[verification_budget: [parallelism: 2], dummy_costs: [[m_cost: 3, parallelism: 2]]],
+           ~r/at least 8 \* parallelism/}
         ] do
       assert_raise ArgumentError, message, fn -> Argon2id.validate_options!(options) end
     end
@@ -238,7 +257,12 @@ defmodule Digestif.Argon2idTest do
     # The full budget range is available to hosts that opt in explicitly.
     assert :ok =
              Argon2id.validate_options!(
-               verification_budget: [m_cost: 21, t_cost: 16, parallelism: 8]
+               verification_budget: [m_cost: 21, t_cost: 16, parallelism: 8],
+               dummy_costs: [
+                 [m_cost: 14, t_cost: 1, parallelism: 1],
+                 [m_cost: 4, parallelism: 2],
+                 [m_cost: 17, t_cost: 3]
+               ]
              )
   end
 
@@ -351,5 +375,145 @@ defmodule Digestif.Argon2idTest do
     Process.put(:failing_argon2_message, "Decoding failed")
     refute Argon2id.verify("secret", encoded, opts)
     assert_received :argon2_dummy_called
+  end
+
+  defmodule CostTrackingArgon2Backend do
+    def hash_pwd_salt(_password, _options), do: raise("unused")
+
+    def verify_pass(password, phc_hash) do
+      [m, t, p] =
+        Regex.run(~r/m=(\d+),t=(\d+),p=(\d+)/, phc_hash, capture: :all_but_first)
+        |> Enum.map(&String.to_integer/1)
+
+      case Process.get(:cost_tracking_argon2_mode) do
+        :decode_error ->
+          raise ArgumentError, "Decoding failed"
+
+        :non_boolean ->
+          send(self(), {:argon2_work, {:verify, {m, t, p}}})
+          :unexpected
+
+        nil ->
+          send(self(), {:argon2_work, {:verify, {m, t, p}}})
+          password == "match"
+      end
+    end
+
+    def no_user_verify(options) do
+      key =
+        {Bitwise.bsl(1, Keyword.fetch!(options, :m_cost)), Keyword.fetch!(options, :t_cost),
+         Keyword.fetch!(options, :parallelism)}
+
+      send(self(), {:argon2_work, {:dummy, key}})
+      false
+    end
+  end
+
+  test "dummy_costs aligns failed-login profile sets across active Argon2id costs" do
+    salt = Base.encode64(:binary.copy(<<1>>, 16), padding: false)
+    tag = Base.encode64(:binary.copy(<<2>>, 32), padding: false)
+    hash_for = fn m, t, p -> "$argon2id$v=19$m=#{m},t=#{t},p=#{p}$#{salt}$#{tag}" end
+
+    opts = [
+      backend: CostTrackingArgon2Backend,
+      m_cost: 16,
+      t_cost: 3,
+      parallelism: 1,
+      verification_budget: [m_cost: 17, parallelism: 2],
+      dummy_costs: [[m_cost: 15, t_cost: 2], [m_cost: 17, t_cost: 2]]
+    ]
+
+    expected_multiset = Enum.sort([{65_536, 3, 1}, {32_768, 2, 1}, {131_072, 2, 1}])
+
+    drain_work = fn ->
+      Stream.repeatedly(fn ->
+        receive do
+          {:argon2_work, entry} -> entry
+        after
+          0 -> :done
+        end
+      end)
+      |> Enum.take_while(&(&1 != :done))
+    end
+
+    refute Argon2id.no_user_verify("wrong", opts)
+    no_user_work = drain_work.()
+    assert Enum.all?(no_user_work, &match?({:dummy, _}, &1))
+    assert Enum.sort(Enum.map(no_user_work, &elem(&1, 1))) == expected_multiset
+
+    # Declared primary, earlier, and stronger in-budget profiles execute the exact
+    # same multiset of cost profiles on wrong-password failure.
+    for {m, t, p} <- expected_multiset do
+      refute Argon2id.verify("wrong", hash_for.(m, t, p), opts)
+      work = drain_work.()
+      assert Enum.count(work, &match?({:verify, {^m, ^t, ^p}}, &1)) == 1
+      assert Enum.sort(Enum.map(work, &elem(&1, 1))) == expected_multiset
+    end
+
+    # Successful verification returns immediately without dummy work.
+    assert Argon2id.verify("match", hash_for.(32_768, 2, 1), opts)
+    assert drain_work.() == [{:verify, {32_768, 2, 1}}]
+
+    # Malformed, over-budget, oversized, and non-operational backend errors run all profiles.
+    oversized = String.duplicate("a", Digestif.Hasher.max_password_bytes() + 1)
+
+    for call <- [
+          fn -> Argon2id.verify("wrong", "malformed", opts) end,
+          fn -> Argon2id.verify("wrong", hash_for.(262_144, 3, 1), opts) end,
+          fn -> Argon2id.verify(oversized, hash_for.(32_768, 2, 1), opts) end
+        ] do
+      refute call.()
+      assert Enum.sort(Enum.map(drain_work.(), &elem(&1, 1))) == expected_multiset
+    end
+
+    Process.put(:cost_tracking_argon2_mode, :decode_error)
+    refute Argon2id.verify("wrong", hash_for.(32_768, 2, 1), opts)
+    assert Enum.sort(Enum.map(drain_work.(), &elem(&1, 1))) == expected_multiset
+    Process.delete(:cost_tracking_argon2_mode)
+
+    # Undeclared weaker (including non-power-of-two) and higher-parallelism hashes
+    # execute all configured dummy profiles so they do not fast-fail.
+    for {m, t, p} <- [{16_384, 1, 1}, {19_456, 2, 1}, {65_536, 3, 2}] do
+      refute Argon2id.verify("wrong", hash_for.(m, t, p), opts)
+      work = drain_work.()
+      assert {:verify, {m, t, p}} in work
+      dummies = for {:dummy, key} <- work, do: key
+      assert Enum.sort(dummies) == expected_multiset
+    end
+
+    # Undeclared stronger hash with no higher parallelism skips the primary dummy profile.
+    refute Argon2id.verify("wrong", hash_for.(131_072, 3, 1), opts)
+    work = drain_work.()
+    assert {:verify, {131_072, 3, 1}} in work
+    dummies = for {:dummy, key} <- work, do: key
+    assert Enum.sort(dummies) == Enum.sort([{32_768, 2, 1}, {131_072, 2, 1}])
+
+    # Non-boolean backend results pass through so Hasher can enforce its contract.
+    Process.put(:cost_tracking_argon2_mode, :non_boolean)
+    assert Argon2id.verify("wrong", hash_for.(32_768, 2, 1), opts) == :unexpected
+    assert drain_work.() == [{:verify, {32_768, 2, 1}}]
+    Process.delete(:cost_tracking_argon2_mode)
+  end
+
+  test "real Argon2 backend executes below-floor dummy_costs cleanly while migrating" do
+    legacy_hash =
+      Argon2.Base.hash_password(
+        "correct horse battery staple",
+        :crypto.strong_rand_bytes(16),
+        m_cost: 10,
+        t_cost: 1,
+        parallelism: 1,
+        hashlen: 32
+      )
+
+    opts = [m_cost: 15, t_cost: 2, parallelism: 1, dummy_costs: [[m_cost: 10, t_cost: 1]]]
+    assert {:ok, current_hash} = Argon2id.hash("correct horse battery staple", opts)
+    assert String.starts_with?(current_hash, "$argon2id$v=19$m=32768,t=2,p=1$")
+    assert Argon2id.verify("correct horse battery staple", legacy_hash, opts)
+    assert Argon2id.needs_rehash?(legacy_hash, opts)
+    refute Argon2id.needs_rehash?(current_hash, opts)
+    refute Argon2id.verify("wrong", legacy_hash, opts)
+    refute Argon2id.verify("wrong", current_hash, opts)
+    refute Argon2id.no_user_verify("wrong", opts)
   end
 end
