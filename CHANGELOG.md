@@ -58,6 +58,10 @@
   unconditionally (preventing alias collisions when a primary omits
   `algorithm/0`), require keyword-list options, and validate `primary_hasher`
   in `Digestif.Hasher.needs_rehash?/3`.
+- Stopped `Digestif.Bcrypt.needs_rehash?/2` from recommending a legacy-prefix
+  (`$2a$` / `$2y$`) replacement when a verified hash within `:max_cost` has a
+  cost above `:log_rounds`, preventing automatic format upgrades from
+  downgrading the stored bcrypt work factor.
 - Enforced full canonical PHC format parsing in `Digestif.Argon2id` (rejecting
   embedded NUL bytes, trailing payloads, and leading-zero parameters at
   preflight) and surfaced native libargon2 memory-allocation and threading

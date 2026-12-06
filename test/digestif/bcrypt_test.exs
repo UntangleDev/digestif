@@ -111,6 +111,28 @@ defmodule Digestif.BcryptTest do
     assert BcryptHasher.needs_rehash?(String.replace_prefix(hash, "$2b$", "$2a$"), log_rounds: 10)
     assert BcryptHasher.needs_rehash?(String.replace_prefix(hash, "$2b$", "$2y$"), log_rounds: 10)
     assert BcryptHasher.needs_rehash?("not a hash", log_rounds: 10)
+
+    # Stronger legacy prefixes within :max_cost must not trigger automatic
+    # replacement at a lower :log_rounds target, which would downgrade cost.
+    stronger_2a = Bcrypt.Base.hash_password(@password, Bcrypt.Base.gen_salt(11, true))
+    stronger_2y = String.replace_prefix(stronger, "$2b$", "$2y$")
+
+    for legacy_strong <- [stronger_2a, stronger_2y] do
+      assert BcryptHasher.verify(@password, legacy_strong, log_rounds: 10, max_cost: 11)
+      refute BcryptHasher.needs_rehash?(legacy_strong, log_rounds: 10, max_cost: 11)
+      refute BcryptHasher.verify(@password, legacy_strong, log_rounds: 10, max_cost: 10)
+      assert BcryptHasher.needs_rehash?(legacy_strong, log_rounds: 10, max_cost: 10)
+    end
+
+    # Legacy prefixes below :log_rounds continue to trigger upgrades.
+    weaker_2a = Bcrypt.Base.hash_password(@password, Bcrypt.Base.gen_salt(9, true))
+    weaker_2b = Bcrypt.Base.hash_password(@password, Bcrypt.Base.gen_salt(9, false))
+    weaker_2y = String.replace_prefix(weaker_2b, "$2b$", "$2y$")
+
+    for weaker <- [weaker_2a, weaker_2b, weaker_2y] do
+      assert BcryptHasher.verify(@password, weaker, log_rounds: 10, max_cost: 11)
+      assert BcryptHasher.needs_rehash?(weaker, log_rounds: 10, max_cost: 11)
+    end
   end
 
   test "the dispatcher routes every bcrypt prefix through the declared aliases" do

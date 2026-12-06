@@ -152,9 +152,15 @@ defmodule Digestif.Bcrypt do
   end
 
   @doc """
-  Returns whether a stored bcrypt hash uses a legacy prefix, has a cost below
-  `:log_rounds`, or exceeds `:max_cost`. Stronger `$2b$` hashes within
-  `:max_cost` return `false` and are not downgraded.
+  Returns whether a stored bcrypt hash has a cost below `:log_rounds`, exceeds
+  `:max_cost`, or uses a legacy prefix (`$2a$` or `$2y$`) at `:log_rounds`.
+
+  Stronger hashes within `:max_cost` — including legacy `$2a$` and `$2y$`
+  prefixes — return `false` rather than recommending a replacement that would
+  downgrade their work factor to `:log_rounds`. To upgrade stronger legacy
+  prefixes to `$2b$` without lowering cost, raise `:log_rounds` to match; to
+  migrate off bcrypt altogether, configure `Digestif.Bcrypt` under
+  `:legacy_hashers`.
   """
   @impl true
   @spec needs_rehash?(String.t(), keyword()) :: boolean()
@@ -163,9 +169,12 @@ defmodule Digestif.Bcrypt do
 
     case parse_hash(encoded_hash) do
       {:ok, parsed} ->
-        parsed.prefix != @algorithm or
-          parsed.cost < normalized.log_rounds or
-          parsed.cost > normalized.max_cost
+        # A format upgrade only replaces through hash/2 at normalized.log_rounds,
+        # so skip legacy-prefix rehashing when the verified cost is already higher
+        # (and still within :max_cost) rather than silently downgrading work factor.
+        parsed.cost < normalized.log_rounds or
+          parsed.cost > normalized.max_cost or
+          (parsed.prefix != @algorithm and parsed.cost == normalized.log_rounds)
 
       :error ->
         true

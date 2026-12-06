@@ -277,6 +277,72 @@ defmodule DigestifTest do
     assert collision_message =~ "must be unique"
   end
 
+  test "documented bcrypt rehash flow preserves stronger in-budget legacy-prefix work factors" do
+    password = "correct horse battery staple"
+    Application.put_env(:digestif, :hasher, {Digestif.Bcrypt, [log_rounds: 10, max_cost: 11]})
+
+    rehash_flow = fn stored ->
+      if Digestif.verify?(password, stored) do
+        if Digestif.needs_rehash?(stored),
+          do: {:replaced, Digestif.hash(password)},
+          else: {:kept, stored}
+      else
+        :rejected
+      end
+    end
+
+    bcrypt_cost = fn hash ->
+      [_, _, raw_cost, _] = String.split(hash, "$")
+      String.to_integer(raw_cost)
+    end
+
+    strong_2a = Bcrypt.Base.hash_password(password, Bcrypt.Base.gen_salt(11, true))
+    strong_2b = Bcrypt.Base.hash_password(password, Bcrypt.Base.gen_salt(11, false))
+    strong_2y = String.replace_prefix(strong_2b, "$2b$", "$2y$")
+
+    for stored <- [strong_2a, strong_2y] do
+      assert {:kept, ^stored} = rehash_flow.(stored)
+      assert bcrypt_cost.(stored) == 11
+    end
+
+    target_2a = Bcrypt.Base.hash_password(password, Bcrypt.Base.gen_salt(10, true))
+    target_2b = Bcrypt.Base.hash_password(password, Bcrypt.Base.gen_salt(10, false))
+    target_2y = String.replace_prefix(target_2b, "$2b$", "$2y$")
+
+    for stored <- [target_2a, target_2y] do
+      assert {:replaced, replacement} = rehash_flow.(stored)
+      assert String.starts_with?(replacement, "$2b$10$")
+      assert bcrypt_cost.(replacement) == 10
+    end
+
+    weak_2a = Bcrypt.Base.hash_password(password, Bcrypt.Base.gen_salt(9, true))
+    weak_2b = Bcrypt.Base.hash_password(password, Bcrypt.Base.gen_salt(9, false))
+    weak_2y = String.replace_prefix(weak_2b, "$2b$", "$2y$")
+
+    for stored <- [weak_2a, weak_2y] do
+      assert {:replaced, replacement} = rehash_flow.(stored)
+      assert String.starts_with?(replacement, "$2b$10$")
+      assert bcrypt_cost.(replacement) == 10
+    end
+
+    over_budget_2a = Bcrypt.Base.hash_password(password, Bcrypt.Base.gen_salt(12, true))
+    assert :rejected = rehash_flow.(over_budget_2a)
+    assert Digestif.needs_rehash?(over_budget_2a)
+
+    # Listing Bcrypt under :legacy_hashers still migrates stronger legacy-prefix
+    # hashes to the primary algorithm.
+    Application.put_env(:digestif, :hasher, {TestHasher, []})
+
+    Application.put_env(:digestif, :legacy_hashers, [
+      {Digestif.Bcrypt, [log_rounds: 10, max_cost: 11]}
+    ])
+
+    for stored <- [strong_2a, strong_2y] do
+      assert Digestif.verify?(password, stored)
+      assert Digestif.needs_rehash?(stored)
+    end
+  end
+
   defp restore_env(key, nil), do: Application.delete_env(:digestif, key)
   defp restore_env(key, value), do: Application.put_env(:digestif, key, value)
 end
