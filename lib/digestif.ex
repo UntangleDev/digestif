@@ -180,7 +180,11 @@ defmodule Digestif do
   `Application.start/2` so misconfigurations fail at startup rather than at
   the first login.
   """
-  @spec validate_config() :: :ok | {:error, Exception.t()}
+  # ArgumentError is a stdlib struct that does not define ArgumentError.t(), so
+  # naming %ArgumentError{} directly keeps the spec aligned with the contract
+  # without introducing a project compile-time dependency.
+  # credo:disable-for-next-line Credo.Check.Warning.SpecWithStruct
+  @spec validate_config() :: :ok | {:error, %ArgumentError{}}
   def validate_config do
     configured_hashers()
     :ok
